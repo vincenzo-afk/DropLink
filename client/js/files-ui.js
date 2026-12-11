@@ -19,6 +19,18 @@
     verifying: 'Verifying…', done: 'Done · verified', rejected: 'Rejected', cancelled: 'Cancelled', failed: 'Failed',
   };
 
+  // Types that can run code when opened, worth a warning before sending or opening.
+  const RISKY = /\.(exe|msi|bat|cmd|com|scr|pif|ps1|vbs|vbe|js|jse|wsf|hta|jar|apk|dmg|pkg|app|sh|run|deb|rpm|lnk|reg|dll|iso|html?|xhtml|svg)$/i;
+  const settings = () => window.DropLinkSettings;
+  const notify = (...args) => window.DropLinkUX?.notify(...args);
+
+  function warningsFor(name, size) {
+    const out = [];
+    if (RISKY.test(name)) out.push('can run code when opened; open only if you trust the sender');
+    if (size > 2 * 1024 ** 3) out.push('very large; both browsers need enough free storage');
+    return out;
+  }
+
   const $ = (id) => document.getElementById(id);
   const kindOf = (mime) => Object.keys(PREVIEW).find((key) => PREVIEW[key].test(mime.toLowerCase()));
 
@@ -55,6 +67,41 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  // ---- Saving: a chosen folder (where supported) or a normal download -------------
+  let saveDir = null;
+  const usedNames = new Set();
+
+  /** "report.pdf" -> "report (1).pdf" while the name is taken. */
+  function uniqueName(name, taken) {
+    if (!taken(name)) return name;
+    const dot = name.lastIndexOf('.');
+    const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    for (let i = 1; ; i++) {
+      const next = `${base} (${i})${ext}`;
+      if (!taken(next)) return next;
+    }
+  }
+
+  async function saveBlob(blob, filename) {
+    if (saveDir) {
+      try {
+        const existing = new Set();
+        for await (const key of saveDir.keys()) existing.add(key);
+        const name = uniqueName(filename, (n) => existing.has(n));
+        const writable = await (await saveDir.getFileHandle(name, { create: true })).createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return name;
+      } catch (err) {
+        saveDir = null; // permission withdrawn: fall back to a normal download
+      }
+    }
+    const name = uniqueName(filename, (n) => usedNames.has(n));
+    usedNames.add(name);
+    downloadBlob(blob, name);
+    return name;
   }
 
   // ---- Where incoming bytes go -------------------------------------------------
@@ -118,6 +165,11 @@
     const unchecked = new Set(); // recipients the user has deselected
     let incomingPaused = false;
 
+    const offline = []; // files kept for someone who left: { who, file, path, until, timer }
+    const staged = []; // files waiting in the review tray
+    let freeSpace = Infinity;
+    navigator.storage?.estimate?.().then((e) => (freeSpace = (e.quota || Infinity) - (e.usage || 0))).catch(() => {});
+
     const autoAccept = $('autoAccept');
     autoAccept.checked = localStorage.getItem(AUTO_ACCEPT_KEY) === '1';
 
@@ -164,6 +216,9 @@
       if (!targets.length) return toast('Choose at least one recipient.', 'error');
 
       for (let { file, path } of items) {
+        if (settings().get('stripExif') && window.DropLinkPrivacy.REENCODABLE.includes(file.type)) {
+          file = await window.DropLinkPrivacy.stripImageMetadata(file).catch(() => file);
+        }
         if ($('scrubToggle').checked) {
           try {
             ({ file, path } = await window.DropLinkPrivacy.scrub(file, path));
@@ -176,7 +231,6 @@
       }
     }
 
-    const sendFiles = (list) => send(Array.from(list, (file) => ({ file, path: file.webkitRelativePath || null })));
 
     /** Recursively gather { file, path } from a FileSystemEntry. */
     async function collectEntry(entry, prefix, out) {
@@ -237,6 +291,17 @@
       if (r.direction === 'in' && r.state === 'offered') {
         const duplicate = findByHash(r.hash);
         status = duplicate ? `You already have this file (${duplicate.name})` : 'Wants to send you this';
+        const cautions = warningsFor(r.name, r.size);
+        if (r.size > freeSpace) cautions.push("may not fit in this browser's storage");
+        if (cautions.length) status += ` · Caution: ${cautions.join('; ')}`;
+        if (!r.notified) {
+          r.notified = true;
+          if (!autoAccept.checked) notify('request', `${nameOf(r.peerId)} wants to send a file`, r.name);
+        }
+      }
+      if (FINISHED.includes(r.state) && !r.logged) {
+        r.logged = true;
+        addHistory(r);
       }
       if (r.priority && !FINISHED.includes(r.state)) status += ' · priority';
       row.querySelector('.transfer-row__percent').textContent = status;
@@ -247,6 +312,18 @@
         row.dataset.signature = signature;
         row.querySelector('.transfer-row__actions').replaceChildren(...actions(r));
       }
+    }
+
+    // ---- history (memory only, this session) ------------------------------------------
+    function addHistory(r) {
+      const entry = node('div', 'history-row');
+      const arrow = r.direction === 'in' ? '↓' : '↑';
+      const who = `${r.direction === 'in' ? 'from' : 'to'} ${nameOf(r.peerId)}`;
+      entry.textContent = `${new Date().toLocaleTimeString()} ${arrow} ${r.path || r.name} · ${formatBytes(r.size)} · ${who} · ${LABELS[r.state] || r.state}`;
+      entry.dataset.state = r.state;
+      const list = $('historyList');
+      list.prepend(entry);
+      while (list.childElementCount > 200) list.lastElementChild.remove();
     }
 
     const records = (direction) => Array.from(manager.records.values()).filter((r) => r.direction === direction);
@@ -307,7 +384,11 @@
     function fileControls(item) {
       const out = [];
       if (kindOf(item.mime)) out.push(button('Preview', () => preview(item), 'link-btn preview-btn'));
-      out.push(button('Download', () => downloadBlob(item.blob, item.name), 'btn btn--ghost btn--small download-btn'));
+      out.push(button('Download', () => saveBlob(item.blob, item.name), 'btn btn--ghost btn--small download-btn'));
+      const shareable = new File([item.blob], item.name, { type: item.mime });
+      if (navigator.canShare?.({ files: [shareable] })) {
+        out.push(button('Share', () => navigator.share({ files: [shareable] }).catch(() => {}), 'link-btn share-btn'));
+      }
       return out;
     }
 
@@ -335,6 +416,7 @@
       $('downloadAllBtn').hidden = received.size < 2;
       if (received.size >= 2) loadJsZip().catch(() => {});
       toast(`Received "${item.name}"`, 'success');
+      notify('done', 'File received', item.name);
     }
 
     const countLabel = (n) => `${n} file${n === 1 ? '' : 's'}`;
@@ -406,7 +488,7 @@
         taken.add(unique);
         zip.file(unique, blob);
       });
-      downloadBlob(await zip.generateAsync({ type: 'blob' }), filename);
+      await saveBlob(await zip.generateAsync({ type: 'blob' }), filename);
     }
 
     function downloadFolder(bucket, top) {
@@ -464,7 +546,7 @@
       input.addEventListener('change', () => {
         const picked = Array.from(input.files);
         input.value = '';
-        sendFiles(picked);
+        submit(picked.map((file) => ({ file, path: file.webkitRelativePath || null })));
       });
     });
     dropZone.addEventListener('click', () => fileInput.click());
@@ -488,34 +570,180 @@
       const entries = Array.from(data.items || [])
         .map((item) => (item.kind === 'file' && item.webkitGetAsEntry ? item.webkitGetAsEntry() : null))
         .filter(Boolean);
-      if (!entries.some((entry) => entry.isDirectory)) return sendFiles(data.files);
+      if (!entries.some((entry) => entry.isDirectory)) return stage(Array.from(data.files, (file) => ({ file, path: null })));
       try {
         const collected = [];
         for (const entry of entries) await collectEntry(entry, '', collected);
-        send(collected);
+        stage(collected);
       } catch (err) {
         toast('Could not read the dropped folder.', 'error');
       }
     });
 
     document.addEventListener('paste', (e) => {
+      if (e.target?.closest?.('#chatForm')) return; // pasted into chat: becomes a chat attachment
       const files = Array.from(e.clipboardData?.files || []);
       if (!files.length) return;
       e.preventDefault();
+      // Several files can be copied from a file manager at once; screenshots all arrive as image.png.
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-      sendFiles(files.map((file) =>
-        file.name === 'image.png' ? new File([file], `pasted-${stamp}.png`, { type: file.type }) : file
-      ));
+      let n = 0;
+      submit(files.map((file) => ({
+        file: file.name === 'image.png' ? new File([file], `pasted-${stamp}${n++ ? `-${n}` : ''}.png`, { type: file.type }) : file,
+        path: null,
+      })));
     });
+
+    // ---- review before sending ---------------------------------------------------------------
+    const submit = (items) => (settings().get('reviewBeforeSend') ? stage(items) : send(items));
+
+    function stage(items) {
+      if (!canSend()) return toast('The owner has turned off file sending for you.', 'error');
+      items.forEach((item) => {
+        const entry = { ...item, rename: item.file.name, meta: [] };
+        staged.push(entry);
+        window.DropLinkPrivacy?.detectMetadata(item.file).then((found) => {
+          entry.meta = found;
+          renderStaging();
+        }).catch(() => {});
+      });
+      renderStaging();
+      $('stagingSend').focus();
+    }
+
+    function clearStaging() {
+      staged.splice(0).forEach((s) => s.thumb && URL.revokeObjectURL(s.thumb));
+      renderStaging();
+    }
+
+    function renderStaging() {
+      $('stagingTray').hidden = !staged.length;
+      $('stagingSend').textContent = staged.length > 1 ? `Send ${staged.length} files` : 'Send';
+      $('stagingList').replaceChildren(...staged.map((s) => {
+        const row = node('div', 'staging-row');
+        if (/^image\/(png|jpeg|gif|webp)$/.test(s.file.type)) {
+          const img = node('img', 'staging-row__thumb');
+          img.alt = '';
+          img.src = s.thumb || (s.thumb = URL.createObjectURL(s.file));
+          row.append(img);
+        }
+        const name = node('input', 'input input--inline staging-row__name');
+        name.value = s.rename;
+        name.disabled = Boolean(s.path);
+        name.setAttribute('aria-label', `Name to send ${s.file.name} as`);
+        name.addEventListener('input', () => (s.rename = name.value));
+        row.append(name, node('span', 'staging-row__info', `${s.path ? `${s.path} · ` : ''}${formatBytes(s.file.size)}`));
+        const notes = warningsFor(s.file.name, s.file.size);
+        if (s.meta.length) notes.push(`contains ${s.meta.join(', ')}`);
+        if (notes.length) row.append(node('span', 'staging-row__warn', `Caution: ${notes.join('; ')}`));
+        if (s.meta.length && window.DropLinkPrivacy.REENCODABLE.includes(s.file.type)) {
+          row.append(button('Remove metadata', async () => {
+            s.file = await window.DropLinkPrivacy.stripImageMetadata(s.file);
+            s.meta = await window.DropLinkPrivacy.detectMetadata(s.file);
+            renderStaging();
+          }, 'link-btn strip-btn'));
+        }
+        row.append(button('Remove', () => {
+          staged.splice(staged.indexOf(s), 1);
+          if (s.thumb) URL.revokeObjectURL(s.thumb);
+          renderStaging();
+        }, 'link-btn'));
+        return row;
+      }));
+    }
+
+    $('stagingCancel').addEventListener('click', clearStaging);
+    $('stagingSend').addEventListener('click', () => {
+      const items = staged.map((s) => {
+        const rename = window.DropLinkTransfer.sanitizeFileName(s.rename);
+        return { file: !s.path && rename !== s.file.name ? new File([s.file], rename, { type: s.file.type }) : s.file, path: s.path };
+      });
+      clearStaging();
+      send(items);
+    });
+
+    // ---- offline queue: files for someone who left, kept in memory --------------------------
+    function holdForLater(peerId) {
+      const keep = Number(settings().get('offlineKeep')) || 0;
+      if (!keep) return;
+      const who = nameOf(peerId);
+      records('out')
+        .filter((r) => r.peerId === peerId && !FINISHED.includes(r.state) && r.file)
+        .forEach((r) => {
+          const entry = { who, file: r.file, path: r.path, until: Date.now() + keep * 1000 };
+          entry.timer = setTimeout(() => dropOffline(entry), keep * 1000);
+          offline.push(entry);
+        });
+      renderOffline();
+    }
+
+    function dropOffline(entry) {
+      clearTimeout(entry.timer);
+      const i = offline.indexOf(entry);
+      if (i >= 0) offline.splice(i, 1);
+      renderOffline();
+    }
+
+    /**
+     * Someone with the same display name connected. Names are not proof of
+     * identity (anyone admitted could pick "Ben"), so the sender confirms
+     * before anything is resent.
+     */
+    function resumeFor(peerId) {
+      const who = nameOf(peerId);
+      const mine = offline.filter((e) => e.who === who);
+      if (!mine.length) return;
+      mine.forEach((e) => (e.candidate = peerId));
+      renderOffline();
+      toast(`${who} is back. Confirm to resend ${mine.length} queued file${mine.length === 1 ? '' : 's'}.`, 'info');
+    }
+
+    function resend(entry) {
+      if (!getPeers().some((p) => p.id === entry.candidate)) return toast(`${entry.who} is not connected.`, 'error');
+      dropOffline(entry);
+      manager.queue(entry.file, entry.path, [entry.candidate]).catch(() => {});
+    }
+
+    function renderOffline() {
+      $('offlineList').replaceChildren(...offline.map((e) => {
+        const row = node('div', 'transfer-row transfer-row--queued');
+        row.append(
+          node('span', 'transfer-row__name', e.path || e.file.name),
+          node('span', 'transfer-row__stats', e.candidate
+            ? `${e.who} is back; check it is them (safety number) before resending`
+            : `Queued for ${e.who} · kept until ${new Date(e.until).toLocaleTimeString()}`),
+          ...(e.candidate ? [button(`Resend to ${e.who}`, () => resend(e), 'link-btn resend-btn')] : []),
+          button('Cancel', () => dropOffline(e))
+        );
+        return row;
+      }));
+    }
+
+    // ---- save location -------------------------------------------------------------------------
+    if ('showDirectoryPicker' in window) {
+      $('saveDirBtn').hidden = false;
+      $('saveDirBtn').addEventListener('click', async () => {
+        try {
+          saveDir = await window.showDirectoryPicker({ mode: 'readwrite' });
+          $('saveDirName').hidden = false;
+          $('saveDirName').textContent = `Downloads are saved into the folder “${saveDir.name}”. Name clashes get a number added.`;
+        } catch {
+          /* cancelled */
+        }
+      });
+    }
 
     /** Release every received file, including those streamed to disk. */
     async function wipe() {
+      offline.slice().forEach(dropOffline);
+      clearStaging();
+      saveDir = null;
       Array.from(received).forEach(discard);
       manager.records.clear();
       await Promise.all(Array.from(diskFiles, (remove) => remove()));
     }
 
-    return { manager, renderRecipients, wipe };
+    return { manager, renderRecipients, wipe, holdForLater, resumeFor, stage, saveBlob };
   }
 
   window.DropLinkFiles = { create };
