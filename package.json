@@ -7,9 +7,10 @@
   "scripts": {
     "start": "node server/server.js",
     "dev": "node --watch server/server.js",
-    "test": "node --test --test-timeout=60000 test/integration.test.js test/secure.test.js test/rooms.test.js test/sha256.test.js test/transfer.test.js",
+    "test": "node --test --test-timeout=60000 test/integration.test.js test/secure.test.js test/rooms.test.js test/sha256.test.js test/transfer.test.js test/ice.test.js",
     "test:e2e": "node --test --test-timeout=150000 --test-concurrency=1 test/e2e.browser.test.js",
-    "audit:security": "node scripts/security-audit.js"
+    "audit:security": "node scripts/security-audit.js",
+    "sync:vercel": "node scripts/sync-vercel.js"
   },
   "keywords": [
     "webrtc",

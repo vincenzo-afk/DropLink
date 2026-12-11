@@ -17,6 +17,7 @@ const { WebSocketServer } = require('ws');
 
 const { SECURITY_HEADERS } = require('./headers');
 const { attachSignaling } = require('./signaling');
+const { iceConfig } = require('./ice');
 
 const PORT = process.env.PORT || 3000;
 const CLIENT_DIR = path.join(__dirname, '..', 'client');
@@ -39,6 +40,12 @@ app.get('/', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'index.html')));
 // instead of returning a 404 (which shows up as console noise in every tab).
 app.get('/favicon.ico', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'assets', 'favicon.ico')));
 app.get('/room', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'room.html')));
+
+// ICE servers (STUN/TURN). Fetched per room visit so TURN credentials stay short-lived.
+app.get('/config', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(iceConfig());
+});
 
 app.get('/health', (req, res) => {
   res.json({
