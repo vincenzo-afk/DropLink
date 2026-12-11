@@ -6,7 +6,7 @@
  *
  * IMPORTANT: this process never sees file contents. Files travel directly
  * between browsers over WebRTC DataChannels. The only bytes that pass
- * through here are room codes, usernames, and WebRTC handshake metadata.
+ * through here are room codes, invite tickets and WebRTC handshake data.
  */
 
 const path = require('path');
@@ -16,7 +16,6 @@ const compression = require('compression');
 const { WebSocketServer } = require('ws');
 
 const { SECURITY_HEADERS } = require('./headers');
-const roomManager = require('./roomManager');
 const { attachSignaling } = require('./signaling');
 
 const PORT = process.env.PORT || 3000;
@@ -41,12 +40,11 @@ app.get('/', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'index.html')));
 app.get('/favicon.ico', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'assets', 'favicon.ico')));
 app.get('/room', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'room.html')));
 
-app.get('/health', async (req, res) => {
-  const stats = await store.stats();
+app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
-    ...stats,
-    sharedStore: store.shared,
+    rooms: storage.count(),
+    sharedStore: storage.shared,
     uptimeSeconds: Math.round(process.uptime()),
   });
 });
@@ -55,8 +53,7 @@ const server = http.createServer(app);
 // Signaling messages are tiny (SDP/ICE); cap frames to stop memory abuse.
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
-const store = attachSignaling(wss);
-roomManager.startCleanupSweep().unref();
+const storage = attachSignaling(wss);
 
 // On Vercel the platform takes the exported server; elsewhere we listen.
 if (!process.env.VERCEL) {

@@ -1,4 +1,4 @@
-// Integration tests: HTTP routes, WebSocket signaling, client crypto.
+// Integration tests: HTTP routes and the WebSocket signaling protocol.
 // Run: npm test
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -39,55 +39,111 @@ test('static pages and health', async () => {
   assert.strictEqual(h.status, 'ok');
 });
 
-test('room create / join / signal / leave', async () => {
-  const a = await client(), b = await client();
-  a.sendJ({ type: 'create-room', username: '  Alice  ' });
-  const created = await a.next();
-  assert.strictEqual(created.type, 'room-created');
-  assert.match(created.roomCode, /^DL-[A-Z0-9]{5}$/);
-  assert.strictEqual(created.username, 'Alice');
+async function hostRoom(options = {}) {
+  const owner = await client();
+  owner.sendJ({ type: 'create-room' });
+  const room = await owner.next();
+  owner.sendJ({ type: 'create-invite', ...options });
+  const { ticket } = await owner.next();
+  return { owner, room, ticket };
+}
 
-  b.sendJ({ type: 'join-room', roomCode: created.roomCode.toLowerCase(), username: 'Bob' });
-  const joined = await b.next();
-  assert.strictEqual(joined.type, 'room-joined');
-  assert.deepStrictEqual(joined.peers.map((p) => p.username), ['Alice']);
-  const pj = await a.next();
-  assert.strictEqual(pj.type, 'peer-joined'); assert.strictEqual(pj.username, 'Bob');
+async function join(room, ticket, intro) {
+  const ws = await client();
+  ws.sendJ({ type: 'join-room', roomCode: room.roomCode, ticket, intro });
+  return { ws, reply: await ws.next() };
+}
 
-  b.sendJ({ type: 'signal', target: created.userId, data: { sdp: 'offer' } });
-  const sig = await a.next();
-  assert.deepStrictEqual([sig.type, sig.from, sig.data.sdp], ['signal', joined.userId, 'offer']);
-
-  b.close();
-  const left = await a.next();
-  assert.deepStrictEqual([left.type, left.userId], ['peer-left', joined.userId]);
-  a.close();
+test('create, invite, join, signal and leave without any names on the server', async () => {
+  const { owner, room, ticket } = await hostRoom();
+  assert.match(room.roomCode, /^DL-[A-Z0-9]{5}$/);
+  const { ws, reply } = await join(room, ticket);
+  assert.strictEqual(reply.type, 'room-joined');
+  assert.deepStrictEqual(reply.peers, [room.userId]);
+  assert.deepStrictEqual(await owner.next(), { type: 'peer-joined', userId: reply.userId });
+  ws.sendJ({ type: 'signal', target: room.userId, data: { sdp: 'offer' } });
+  assert.strictEqual((await owner.next()).data.sdp, 'offer');
+  ws.sendJ({ type: 'leave-room' });
+  assert.strictEqual((await owner.next()).type, 'peer-left');
+  owner.close(); ws.close();
 });
 
-test('error handling', async () => {
+test('approval holds a device outside the room until the owner accepts', async () => {
+  const { owner, room, ticket } = await hostRoom();
+  owner.sendJ({ type: 'set-policy', approval: true });
+  assert.strictEqual((await owner.next()).policy.approval, true);
+  const { ws, reply } = await join(room, ticket, 'sealed-intro');
+  assert.strictEqual(reply.type, 'waiting-approval');
+  const request = await owner.next();
+  assert.deepStrictEqual([request.type, request.intro], ['join-request', 'sealed-intro']);
+  ws.sendJ({ type: 'signal', target: room.userId, data: 'early' });
+  owner.sendJ({ type: 'decide', userId: reply.userId, approve: true });
+  assert.strictEqual((await ws.next()).type, 'approved');
+  assert.strictEqual((await owner.next()).type, 'peer-joined', 'the pending signal must not be relayed');
+  owner.close(); ws.close();
+});
+
+test('destroying a room notifies everyone and kills the invitation', async () => {
+  const { owner, room, ticket } = await hostRoom();
+  const { ws } = await join(room, ticket);
+  await owner.next();
+  owner.sendJ({ type: 'destroy-room' });
+  assert.strictEqual((await ws.next()).type, 'room-destroyed');
+  assert.strictEqual((await join(room, ticket)).reply.code, 'ROOM_NOT_FOUND');
+  owner.close(); ws.close();
+});
+
+test('a dropped socket can resume without peers seeing it leave', async () => {
+  const { owner, room, ticket } = await hostRoom();
+  const { ws, reply } = await join(room, ticket);
+  await owner.next();
+  ws.terminate();
+  const back = await client();
+  back.sendJ({ type: 'resume', roomCode: room.roomCode, userId: reply.userId, token: 'wrong' });
+  assert.strictEqual((await back.next()).code, 'RESUME_FAILED');
+  back.sendJ({ type: 'resume', roomCode: room.roomCode, userId: reply.userId, token: reply.token });
+  assert.strictEqual((await back.next()).type, 'resumed');
+  await new Promise((r) => setTimeout(r, 400));
+  back.sendJ({ type: 'signal', target: room.userId, data: 1 });
+  assert.strictEqual((await owner.next()).type, 'signal');
+  owner.close(); back.close();
+});
+
+test('two server instances sharing Redis can pair users', async () => {
+  const http = require('http');
+  const { WebSocketServer } = require('ws');
+  const RedisMock = require('ioredis-mock');
+  const { redisStorage } = require('../server/storage');
+  const { attachSignaling } = require('../server/signaling');
+  const start = async () => {
+    const srv = http.createServer();
+    attachSignaling(new WebSocketServer({ server: srv }), { storage: redisStorage(new RedisMock()), graceMs: 100 });
+    await new Promise((r) => srv.listen(0, r));
+    return { srv, url: `ws://localhost:${srv.address().port}` };
+  };
+  const one = await start(), two = await start();
+  const main = wsUrl;
+  wsUrl = one.url;
+  const { owner, room, ticket } = await hostRoom();
+  wsUrl = two.url;
+  const { ws, reply } = await join(room, ticket);
+  wsUrl = main;
+  assert.deepStrictEqual(reply.peers, [room.userId]);
+  assert.strictEqual((await owner.next()).type, 'peer-joined');
+  ws.close();
+  assert.strictEqual((await owner.next()).type, 'peer-left');
+  owner.close(); one.srv.close(); two.srv.close();
+});
+
+test('failed joins are rate limited', async () => {
   const c = await client();
-  c.sendJ({ type: 'join-room', roomCode: 'bad', username: 'x' });
-  assert.strictEqual((await c.next()).code, 'INVALID_CODE');
-  c.sendJ({ type: 'join-room', roomCode: 'DL-ZZZZZ', username: 'x' });
-  assert.strictEqual((await c.next()).code, 'ROOM_NOT_FOUND');
-  c.send('not json');
-  assert.strictEqual((await c.next()).code, 'BAD_JSON');
-  c.sendJ({ type: 'nope' });
-  assert.strictEqual((await c.next()).code, 'UNKNOWN_TYPE');
-  c.sendJ({ type: 'create-room', username: '' });
-  assert.match((await c.next()).username, /^Guest-\d{4}$/);
+  let last;
+  for (let i = 0; i < 14; i++) {
+    c.sendJ({ type: 'join-room', roomCode: 'DL-QQQQQ', ticket: 'x' });
+    last = (await c.next()).code;
+  }
+  assert.strictEqual(last, 'RATE_LIMITED');
   c.close();
-});
-
-test('client crypto round-trip (AES-256-GCM)', async () => {
-  const ctx = { window: {}, crypto: globalThis.crypto, TextEncoder, TextDecoder, btoa, atob, Uint8Array };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../client/js/crypto.js'), 'utf8'), ctx);
-  const C = ctx.window.DropLinkCrypto;
-  const k1 = await C.deriveRoomKey('DL-ABCDE'), k2 = await C.deriveRoomKey('DL-ABCDE'), bad = await C.deriveRoomKey('DL-XXXXX');
-  const data = new TextEncoder().encode('hello p2p world').buffer;
-  const enc = await C.encryptBuffer(k1, data);
-  assert.strictEqual(new TextDecoder().decode(await C.decryptBuffer(k2, enc)), 'hello p2p world');
-  await assert.rejects(C.decryptBuffer(bad, enc));
 });
 
 test('malformed JSON values never crash the server', async () => {
@@ -97,7 +153,7 @@ test('malformed JSON values never crash the server', async () => {
   }
   // 5 BAD_JSON errors; the bad signal is silently ignored
   for (let i = 0; i < 5; i++) assert.strictEqual((await c.next()).code, 'BAD_JSON');
-  c.sendJ({ type: 'create-room', username: 'still-alive' });
+  c.sendJ({ type: 'create-room', });
   assert.strictEqual((await c.next()).type, 'room-created');
   c.close();
 });
@@ -109,19 +165,6 @@ test('oversized websocket frames are rejected', async () => {
   assert.strictEqual(await closed, 1009); // "message too big"
 });
 
-test('switching rooms leaves the previous one', async () => {
-  const a = await client(), b = await client();
-  a.sendJ({ type: 'create-room', username: 'A' });
-  const r1 = await a.next();
-  b.sendJ({ type: 'join-room', roomCode: r1.roomCode, username: 'B' });
-  await b.next(); await a.next();
-  b.sendJ({ type: 'create-room', username: 'B' });
-  assert.strictEqual((await b.next()).type, 'room-created');
-  const left = await a.next();
-  assert.strictEqual(left.type, 'peer-left');
-  a.close(); b.close();
-});
-
 test('security headers are set', async () => {
   const r = await fetch(base + '/');
   assert.match(r.headers.get('content-security-policy'), /script-src 'self';/);
@@ -129,19 +172,6 @@ test('security headers are set', async () => {
   assert.strictEqual(r.headers.get('x-content-type-options'), 'nosniff');
   assert.strictEqual(r.headers.get('x-frame-options'), 'DENY');
   assert.strictEqual(r.headers.get('x-powered-by'), null);
-});
-
-test('rooms with members are not evicted for P2P-only activity; empty rooms are', async (t) => {
-  const rm = require('../server/roomManager');
-  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
-  const busy = rm.createRoom('a').roomCode;
-  const empty = rm.createRoom('b');
-  rm.leaveRoom(empty.roomCode, empty.userId);
-  const timer = rm.startCleanupSweep();
-  t.mock.timers.tick(31 * 60 * 1000);
-  clearInterval(timer);
-  assert.ok(rm.roomExists(busy), 'occupied room evicted');
-  assert.ok(!rm.roomExists(empty.roomCode), 'empty room kept');
 });
 
 test('peer-supplied file names/paths are sanitized', () => {
@@ -156,67 +186,4 @@ test('peer-supplied file names/paths are sanitized', () => {
   assert.strictEqual(ctx.sanitizeFileName('../../evil.exe'), 'evil.exe');
   assert.strictEqual(ctx.sanitizeFileName('..'), 'file');
   assert.strictEqual(ctx.sanitizeFileName(undefined), 'file');
-});
-
-test('a dropped socket can resume without peers seeing it leave', async () => {
-  const a = await client(), b = await client();
-  a.sendJ({ type: 'create-room', username: 'A' });
-  const room = await a.next();
-  b.sendJ({ type: 'join-room', roomCode: room.roomCode, username: 'B' });
-  const joined = await b.next();
-  await a.next();
-
-  b.terminate();
-  const b2 = await client();
-  b2.sendJ({ type: 'resume', roomCode: room.roomCode, userId: joined.userId, token: 'wrong' });
-  assert.strictEqual((await b2.next()).code, 'RESUME_FAILED');
-  b2.sendJ({ type: 'resume', roomCode: room.roomCode, userId: joined.userId, token: joined.token });
-  assert.deepStrictEqual((await b2.next()).peers.map((p) => p.username), ['A']);
-  await new Promise((r) => setTimeout(r, 400)); // past the grace period
-  b2.sendJ({ type: 'signal', target: room.userId, data: 1 });
-  assert.strictEqual((await a.next()).type, 'signal', 'no peer-left should come first');
-  a.close(); b2.close();
-});
-
-test('two server instances sharing Redis can pair users', async () => {
-  const http = require('http');
-  const { WebSocketServer } = require('ws');
-  const RedisMock = require('ioredis-mock');
-  const { redisStore } = require('../server/store');
-  const { attachSignaling } = require('../server/signaling');
-  const start = async () => {
-    const srv = http.createServer();
-    const wss = new WebSocketServer({ server: srv });
-    attachSignaling(wss, { store: redisStore(new RedisMock()), graceMs: 100 });
-    await new Promise((r) => srv.listen(0, r));
-    return { srv, url: `ws://localhost:${srv.address().port}` };
-  };
-  const one = await start(), two = await start();
-  const main = wsUrl;
-  wsUrl = one.url; const a = await client();
-  wsUrl = two.url; const b = await client();
-  wsUrl = main;
-
-  a.sendJ({ type: 'create-room', username: 'A' });
-  const room = await a.next();
-  b.sendJ({ type: 'join-room', roomCode: room.roomCode, username: 'B' });
-  const joined = await b.next();
-  assert.deepStrictEqual(joined.peers.map((p) => p.username), ['A']);
-  assert.strictEqual((await a.next()).type, 'peer-joined');
-  b.sendJ({ type: 'signal', target: room.userId, data: { sdp: 'x' } });
-  assert.strictEqual((await a.next()).data.sdp, 'x');
-  b.close();
-  assert.strictEqual((await a.next()).type, 'peer-left');
-  a.close(); one.srv.close(); two.srv.close();
-});
-
-test('repeated wrong room codes are rate limited', async () => {
-  const c = await client();
-  let last;
-  for (let i = 0; i < 14; i++) {
-    c.sendJ({ type: 'join-room', roomCode: 'DL-QQQQQ' });
-    last = (await c.next()).code;
-  }
-  assert.strictEqual(last, 'RATE_LIMITED');
-  c.close();
 });

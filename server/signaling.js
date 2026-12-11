@@ -1,192 +1,215 @@
 /**
  * signaling.js
  * ------------
- * Thin message router sitting on top of the WebSocket server.
- *
- * This file NEVER touches file data. Its only job is:
- *   1. Room lifecycle (create / join / resume / leave)
- *   2. Relaying WebRTC signaling payloads (offer / answer / ICE candidates)
- *      between two browsers so they can open a direct DataChannel.
- *
- * All delivery goes through the store's publish/subscribe, so it behaves
- * the same on one server or across several instances.
+ * WebSocket protocol on top of the room rules. This server is untrusted by
+ * design: it never receives names, encryption secrets, passwords or content,
+ * only opaque ids, invite tickets and WebRTC handshake data.
  */
 
-const { createStore } = require('./store');
+const { createStorage } = require('./storage');
+const { RoomService } = require('./rooms');
 
-const MAX_USERNAME_LENGTH = 32;
 const ROOM_CODE_PATTERN = /^DL-[A-Z0-9]{5}$/;
 const HEARTBEAT_MS = 30000;
-// Room codes are short, so wrong guesses are rate limited per client.
 const MAX_FAILED_JOINS = 10;
 const FAILED_JOIN_WINDOW_MS = 60 * 1000;
 
-function sanitizeUsername(raw) {
-  const fallback = `Guest-${Math.floor(1000 + Math.random() * 9000)}`;
-  if (typeof raw !== 'string') return fallback;
-  const trimmed = raw.trim().slice(0, MAX_USERNAME_LENGTH);
-  return trimmed.length ? trimmed : fallback;
-}
+const MESSAGES = {
+  ROOM_NOT_FOUND: 'That room doesn’t exist or has expired.',
+  INVITE_INVALID: 'This invitation is invalid, expired or already used.',
+  ROOM_LOCKED: 'The owner has locked this room.',
+  RATE_LIMITED: 'Too many failed attempts. Wait a minute and try again.',
+  RESUME_FAILED: 'This room session has expired.',
+  NOT_OWNER: 'Only the room owner can do that.',
+};
 
 function send(ws, payload) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
 }
 
-function fail(ws, code, message) {
+function fail(ws, code, message = MESSAGES[code] || 'Something went wrong.') {
   send(ws, { type: 'error', code, message });
 }
 
 function clientAddress(req) {
-  // x-real-ip is set by Vercel's edge and cannot be chosen by the client there.
   return (process.env.VERCEL && req.headers['x-real-ip']) || req.socket.remoteAddress || 'unknown';
 }
 
 function attachSignaling(wss, options = {}) {
-  const store = options.store || createStore();
-  // How long a dropped connection may take to come back before peers are told.
+  const storage = options.storage || createStorage();
+  const rooms = new RoomService(storage);
   const graceMs = options.graceMs ?? Number(process.env.RESUME_GRACE_MS || 8000);
-  const failedJoins = new Map(); // address -> { count, resetAt }
+  const failedJoins = new Map();
+  const log = (err) => console.error('DropLink:', err.message);
 
-  function isRateLimited(address) {
+  const isRateLimited = (address) => {
     const entry = failedJoins.get(address);
     return Boolean(entry && entry.resetAt > Date.now() && entry.count >= MAX_FAILED_JOINS);
-  }
+  };
 
-  function recordFailedJoin(address) {
+  const recordFailedJoin = (address) => {
     const entry = failedJoins.get(address);
     if (entry && entry.resetAt > Date.now()) entry.count += 1;
     else failedJoins.set(address, { count: 1, resetAt: Date.now() + FAILED_JOIN_WINDOW_MS });
-  }
+  };
 
-  async function enterRoom(ws, roomCode, userId, conn) {
-    Object.assign(ws, { roomCode, userId, conn });
-    ws.unsubscribe = await store.subscribe(roomCode, ({ to, except, payload }) => {
-      if (to && to !== ws.userId) return;
-      if (except && except === ws.userId) return;
-      send(ws, payload);
-    });
-  }
+  const broadcast = (code, payload, except) => storage.publish(code, { except, payload });
+  const direct = (code, to, payload) => storage.publish(code, { to, payload });
 
   async function detach(ws) {
     const { roomCode, userId, conn, unsubscribe } = ws;
-    Object.assign(ws, { roomCode: null, userId: null, conn: null, unsubscribe: null });
+    Object.assign(ws, { roomCode: null, userId: null, conn: null, unsubscribe: null, pending: false });
     if (unsubscribe) await unsubscribe();
     return { roomCode, userId, conn };
   }
 
-  async function announceLeft(roomCode, userId, conn) {
-    // With a conn id, this is a no-op if the member already reconnected.
-    if (await store.leave(roomCode, userId, conn)) {
-      await store.publish(roomCode, { except: userId, payload: { type: 'peer-left', userId } });
-    }
+  async function attach(ws, roomCode, userId, conn, pending) {
+    await detach(ws);
+    Object.assign(ws, { roomCode, userId, conn, pending });
+    ws.unsubscribe = await storage.subscribe(roomCode, ({ to, except, payload }) => {
+      if (to ? to !== ws.userId : ws.pending && payload.type !== 'room-destroyed') return;
+      if (except && except === ws.userId) return;
+      if (payload.type === 'approved') ws.pending = false;
+      send(ws, payload);
+      if (payload.type === 'room-destroyed' || payload.type === 'denied') detach(ws).catch(log);
+    });
+  }
+
+  async function announceDeparture(roomCode, userId, conn) {
+    const result = await rooms.leave(roomCode, userId, conn);
+    if (!result.removed) return;
+    if (result.wasPending) return direct(roomCode, result.owner, { type: 'request-withdrawn', userId });
+    await broadcast(roomCode, { type: 'peer-left', userId }, userId);
+    if (result.ownerChanged) await broadcast(roomCode, { type: 'owner-changed', owner: result.owner });
   }
 
   async function leaveNow(ws) {
     if (!ws.roomCode) return;
     const { roomCode, userId } = await detach(ws);
-    await announceLeft(roomCode, userId);
+    await announceDeparture(roomCode, userId);
   }
 
   async function disconnect(ws) {
     if (!ws.roomCode) return;
     const { roomCode, userId, conn } = await detach(ws);
-    setTimeout(() => {
-      announceLeft(roomCode, userId, conn).catch((err) => console.error('DropLink:', err.message));
-    }, graceMs).unref();
+    setTimeout(() => announceDeparture(roomCode, userId, conn).catch(log), graceMs).unref();
   }
 
+  /** Reply with the error if the room service refused. */
+  const refused = (ws, result) => {
+    if (result.error) fail(ws, result.error);
+    return Boolean(result.error);
+  };
+
   const handlers = {
-    async 'create-room'(ws, msg) {
-      await leaveNow(ws); // one room per socket
-      const username = sanitizeUsername(msg.username);
-      const { roomCode, userId, token, conn } = await store.create(username);
-      ws.username = username;
-      await enterRoom(ws, roomCode, userId, conn);
-      send(ws, { type: 'room-created', roomCode, userId, token, username, peers: [] });
+    async 'create-room'(ws) {
+      await leaveNow(ws);
+      const { roomCode, userId, token, conn } = await rooms.create();
+      await attach(ws, roomCode, userId, conn, false);
+      send(ws, { type: 'room-created', roomCode, userId, token, owner: userId, peers: [], policy: { locked: false, approval: false } });
     },
 
     async 'join-room'(ws, msg) {
       await leaveNow(ws);
-      if (isRateLimited(ws.address)) {
-        return fail(ws, 'RATE_LIMITED', 'Too many wrong codes. Wait a minute and try again.');
-      }
+      if (isRateLimited(ws.address)) return fail(ws, 'RATE_LIMITED');
       const roomCode = typeof msg.roomCode === 'string' ? msg.roomCode.trim().toUpperCase() : '';
-      if (!ROOM_CODE_PATTERN.test(roomCode)) {
-        recordFailedJoin(ws.address);
-        return fail(ws, 'INVALID_CODE', 'That room code doesn’t look right.');
-      }
-      const username = sanitizeUsername(msg.username);
-      const result = await store.join(roomCode, username);
+      const result = ROOM_CODE_PATTERN.test(roomCode)
+        ? await rooms.join(roomCode, msg.ticket, msg.intro)
+        : { error: 'INVITE_INVALID' };
       if (result.error) {
         recordFailedJoin(ws.address);
-        return fail(ws, result.error, 'That room doesn’t exist or has expired.');
+        return fail(ws, result.error);
       }
-      const { userId, token, conn, peers } = result;
-      ws.username = username;
-      await enterRoom(ws, roomCode, userId, conn);
-      send(ws, { type: 'room-joined', roomCode, userId, token, username, peers });
-      await store.publish(roomCode, { except: userId, payload: { type: 'peer-joined', userId, username } });
+      const { userId, token, conn, owner, pending, peers, policy } = result;
+      await attach(ws, roomCode, userId, conn, Boolean(pending));
+      if (pending) {
+        send(ws, { type: 'waiting-approval', roomCode, userId, token });
+        return direct(roomCode, owner, { type: 'join-request', userId, intro: String(msg.intro || '').slice(0, 600) });
+      }
+      send(ws, { type: 'room-joined', roomCode, userId, token, owner, peers, policy });
+      await broadcast(roomCode, { type: 'peer-joined', userId }, userId);
     },
 
-    // Reconnect after a dropped socket, keeping the same identity so the
-    // existing peer-to-peer links are left alone.
     async resume(ws, msg) {
-      await detach(ws);
-      const { roomCode, userId, token } = msg;
-      const valid = [roomCode, userId, token].every((v) => typeof v === 'string');
-      const result = valid ? await store.resume(roomCode, userId, token) : null;
-      if (!result) return fail(ws, 'RESUME_FAILED', 'This room session has expired.');
-      ws.username = result.username;
-      await enterRoom(ws, roomCode, userId, result.conn);
-      send(ws, { type: 'resumed', peers: result.peers });
+      const { roomCode, userId, token, fresh } = msg;
+      if (![roomCode, userId, token].every((v) => typeof v === 'string')) return fail(ws, 'RESUME_FAILED');
+      const result = await rooms.resume(roomCode, userId, token);
+      if (result.error) return fail(ws, 'RESUME_FAILED');
+      const { conn, pending, owner, policy, peers, requests } = result;
+      await attach(ws, roomCode, userId, conn, pending);
+      send(ws, { type: pending ? 'waiting-approval' : 'resumed', roomCode, userId, token, owner, policy, peers, requests });
+      // The page reloaded: peers must discard the old link and expect a new one.
+      if (fresh && !pending) await broadcast(roomCode, { type: 'peer-reset', userId }, userId);
     },
 
     async signal(ws, msg) {
-      if (!ws.roomCode || typeof msg.target !== 'string') return;
-      await store.touch(ws.roomCode, ws.userId);
-      await store.publish(ws.roomCode, {
-        to: msg.target,
-        payload: { type: 'signal', from: ws.userId, username: ws.username, data: msg.data },
-      });
+      if (!ws.roomCode || ws.pending || typeof msg.target !== 'string') return;
+      const { isMember } = await rooms.touch(ws.roomCode, ws.userId);
+      if (isMember) await direct(ws.roomCode, msg.target, { type: 'signal', from: ws.userId, data: msg.data });
+    },
+
+    async 'create-invite'(ws, msg) {
+      if (!ws.roomCode) return;
+      const result = await rooms.createInvite(ws.roomCode, ws.userId, msg);
+      if (!refused(ws, result)) send(ws, { type: 'invite', ...result });
+    },
+
+    async 'set-policy'(ws, msg) {
+      if (!ws.roomCode) return;
+      const result = await rooms.setPolicy(ws.roomCode, ws.userId, msg);
+      if (!refused(ws, result)) await broadcast(ws.roomCode, { type: 'policy', policy: result.policy });
+    },
+
+    async decide(ws, msg) {
+      if (!ws.roomCode || typeof msg.userId !== 'string') return;
+      const result = await rooms.decide(ws.roomCode, ws.userId, msg.userId, msg.approve === true);
+      if (refused(ws, result)) return;
+      if (!result.approved) return direct(ws.roomCode, msg.userId, { type: 'denied' });
+      const { peers, owner, policy } = result;
+      await direct(ws.roomCode, msg.userId, { type: 'approved', peers, owner, policy });
+      await broadcast(ws.roomCode, { type: 'peer-joined', userId: msg.userId }, msg.userId);
+    },
+
+    async 'destroy-room'(ws) {
+      if (!ws.roomCode) return;
+      const { roomCode, userId } = ws;
+      const result = await rooms.destroy(roomCode, userId);
+      if (!refused(ws, result)) await broadcast(roomCode, { type: 'room-destroyed' });
     },
 
     'leave-room': (ws) => leaveNow(ws),
   };
 
   wss.on('connection', (ws, req) => {
-    Object.assign(ws, { isAlive: true, roomCode: null, userId: null, username: null });
+    Object.assign(ws, { isAlive: true, roomCode: null, userId: null, pending: false });
     ws.address = clientAddress(req);
-    let queue = Promise.resolve(); // handle each client's messages in order
+    let queue = Promise.resolve(); // one client's messages are handled in order
 
     ws.on('pong', () => {
       ws.isAlive = true;
     });
 
     ws.on('message', (raw) => {
-      let msg;
+      let msg = null;
       try {
         msg = JSON.parse(raw);
       } catch (err) {
-        msg = null;
+        /* reported below */
       }
       queue = queue
         .then(() => {
-          // JSON.parse accepts "null", numbers, arrays... only plain objects are messages.
-          if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
-            return fail(ws, 'BAD_JSON', 'Malformed message.');
-          }
+          if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return fail(ws, 'BAD_JSON', 'Malformed message.');
           if (!Object.hasOwn(handlers, msg.type)) return fail(ws, 'UNKNOWN_TYPE', 'Unknown message type.');
           return handlers[msg.type](ws, msg);
         })
         .catch((err) => {
-          // Never let one bad message take down the whole signaling server.
-          console.error('DropLink: error handling message', err.message);
-          fail(ws, 'SERVER_ERROR', 'Something went wrong.');
+          log(err);
+          fail(ws, 'SERVER_ERROR');
         });
     });
 
     const onGone = () => {
-      queue = queue.then(() => disconnect(ws)).catch((err) => console.error('DropLink:', err.message));
+      queue = queue.then(() => disconnect(ws)).catch(log);
     };
     ws.on('close', onGone);
     ws.on('error', onGone);
@@ -195,17 +218,18 @@ function attachSignaling(wss, options = {}) {
   const heartbeat = setInterval(() => {
     const now = Date.now();
     failedJoins.forEach((entry, address) => entry.resetAt < now && failedJoins.delete(address));
+    storage.sweep();
     wss.clients.forEach((ws) => {
-      if (ws.isAlive === false) return ws.terminate(); // 'close' handles cleanup
+      if (ws.isAlive === false) return ws.terminate();
       ws.isAlive = false;
       ws.ping();
-      if (ws.roomCode) store.touch(ws.roomCode, ws.userId).catch(() => {});
+      if (ws.roomCode) rooms.touch(ws.roomCode, ws.userId).catch(log);
     });
   }, HEARTBEAT_MS);
   heartbeat.unref();
-
   wss.on('close', () => clearInterval(heartbeat));
-  return store;
+
+  return storage;
 }
 
 module.exports = { attachSignaling };
