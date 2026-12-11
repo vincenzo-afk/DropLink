@@ -364,10 +364,11 @@
       }
     }
 
-    /** The peer left the room for good. */
-    async peerGone(peerId) {
+    /** The peer left for good, or (direction 'in') reloaded and forgot its sends. */
+    async peerGone(peerId, direction) {
       for (const r of Array.from(this.records.values())) {
         if (r.peerId !== peerId || FINISHED.includes(r.state)) continue;
+        if (direction && r.direction !== direction) continue;
         await this.discard(r);
         this.finish(r, 'cancelled');
       }
