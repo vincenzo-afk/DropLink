@@ -128,4 +128,33 @@
   }
 
   Object.assign(Secure, { safetyNumber });
+
+  // ---- Encrypted frames ------------------------------------------------------
+  // [ key epoch (1) | IV (12) | AES-GCM( kind (1) | body ) ]
+  const KIND_JSON = 0;
+  const KIND_BYTES = 1;
+
+  async function seal(key, epoch, message) {
+    const isBytes = ArrayBuffer.isView(message) || message instanceof ArrayBuffer;
+    const body = isBytes ? message : encoder.encode(JSON.stringify(message));
+    const iv = root.crypto.getRandomValues(new Uint8Array(12));
+    const header = new Uint8Array([epoch]);
+    const plain = concat(new Uint8Array([isBytes ? KIND_BYTES : KIND_JSON]), body);
+    const cipher = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: header }, key, plain);
+    return concat(header, iv, new Uint8Array(cipher)).buffer;
+  }
+
+  /** `keys` maps epoch -> key, so frames in flight survive a rotation. */
+  async function open(keys, frame) {
+    const bytes = new Uint8Array(frame);
+    const key = keys.get(bytes[0]);
+    if (!key) throw new Error('unknown key epoch');
+    const plain = new Uint8Array(
+      await subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(1, 13), additionalData: bytes.subarray(0, 1) }, key, bytes.subarray(13))
+    );
+    const body = plain.subarray(1);
+    return plain[0] === KIND_BYTES ? { bytes: body } : { json: JSON.parse(new TextDecoder().decode(body)) };
+  }
+
+  Object.assign(Secure, { seal, open });
 })(typeof window === 'undefined' ? globalThis : window);
