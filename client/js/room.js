@@ -509,7 +509,7 @@
         <span class="transfer-row__name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
         <span class="transfer-row__stats">${formatBytes(size)}</span>
       </div>
-      <div class="transfer-row__bar"><div class="transfer-row__fill" style="width:0%"></div></div>
+      <div class="transfer-row__bar"><div class="transfer-row__fill"></div></div>
       <div class="transfer-row__meta">
         <span class="transfer-row__percent">0%</span>
         <span class="transfer-row__speed"></span>
