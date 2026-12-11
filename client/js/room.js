@@ -9,23 +9,15 @@
 
 (function () {
   const THEME_KEY = 'droplink:theme';
-  const params = new URLSearchParams(window.location.search);
-  const action = params.get('action'); // 'create' | 'join'
-  const requestedCode = (params.get('code') || '').toUpperCase();
-  // Client-side sanitization mirrors the server's (signaling.js sanitizeUsername):
-  // trimmed, non-empty fallback, capped length. Prevents blank or overlong
-  // display names from reaching the server.
+  const SESSION_KEY = 'droplink:session';
   const MAX_USERNAME_LENGTH = 32;
-  const rawUsername = params.get('username') || '';
-  let username = rawUsername.trim().slice(0, MAX_USERNAME_LENGTH);
-  if (!username) {
-    username = `Guest-${Math.floor(1000 + Math.random() * 9000)}`;
-  }
+  const username =
+    (localStorage.getItem('droplink:username') || '').trim().slice(0, MAX_USERNAME_LENGTH) ||
+    `Guest-${Math.floor(1000 + Math.random() * 9000)}`;
 
   // ---- DOM refs ---------------------------------------------------------
   const el = {
     roomCode: document.getElementById('roomCodeValue'),
-    copyBtn: document.getElementById('copyCodeBtn'),
     qr: document.getElementById('qrCode'),
     qrDownload: document.getElementById('qrDownloadBtn'),
     userList: document.getElementById('userList'),
@@ -71,16 +63,24 @@
 
   // ---- State ------------------------------------------------------------
   let socket = null;
-  let roomCode = null;
-  let localUserId = null;
   let webrtcManager = null;
-  let cryptoKey = null;
-  let sessionToken = null; // lets a dropped signaling socket resume
+  let credentials = null; // { authKey, identity }: memory only
   let reconnectDelay = 500;
   let leaving = false;
-  const roomMembers = new Map(); // userId -> username (everyone the server says is in the room)
-  const peerConnState = new Map(); // userId -> 'connecting' | 'connected' | 'disconnected'
-  const folderBuckets = new Map(); // `${peerId}::${folderName}` -> { name, files: Map, el, countEl }
+  let session = null; // { roomCode, secret, ticket, password, userId, token }
+  let ownerId = null;
+  let invite = null; // latest invitation issued to the owner
+  let copyWhenReady = false;
+  let resumingPage = false; // true on the first resume after a reload
+  let joined = false;
+  const roomMembers = new Map(); // userId -> display name
+  const peerConnState = new Map();
+  const safetyNumbers = new Map();
+  const verified = new Set();
+  const openSafety = new Set();
+  const folderBuckets = new Map();
+  const objectUrls = [];
+  const $ = (id) => document.getElementById(id);
 
   function setConnectionStatus(state, text) {
     if (!el.statusDot) return;
@@ -89,133 +89,265 @@
   }
 
   // ---- Bootstrap ----------------------------------------------------------
-  if (!action || (action === 'join' && !/^DL-[A-Z0-9]{5}$/.test(requestedCode))) {
-    window.location.href = 'index.html';
-    return;
+  function readSession() {
+    try {
+      return JSON.parse(sessionStorage.getItem(SESSION_KEY));
+    } catch (err) {
+      return null;
+    }
   }
 
-  connect();
+  // The password is deliberately not stored: a reload asks for it again.
+  function saveSession() {
+    const { roomCode, secret, userId, token, protectedRoom } = session;
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ roomCode, secret, userId, token, protectedRoom }));
+  }
+
+  function askPassword(text) {
+    $('gateText').textContent = text;
+    $('gate').classList.add('is-open');
+    $('gatePassword').focus();
+    return new Promise((resolve) => {
+      $('gateForm').addEventListener(
+        'submit',
+        (e) => {
+          e.preventDefault();
+          $('gate').classList.remove('is-open');
+          resolve($('gatePassword').value);
+        },
+        { once: true }
+      );
+    });
+  }
+
+  async function start() {
+    const hash = window.location.hash.slice(1);
+    const link = new URLSearchParams(hash);
+    // Scrub the secret from the address bar and history straight away.
+    history.replaceState(null, '', window.location.pathname);
+
+    if (hash === 'create') {
+      const password = sessionStorage.getItem('droplink:new-password') || '';
+      sessionStorage.removeItem('droplink:new-password');
+      session = { secret: window.DropLinkSecure.createSecret(), password, protectedRoom: Boolean(password) };
+    } else if (link.get('k')) {
+      session = {
+        roomCode: link.get('r'),
+        secret: link.get('k'),
+        ticket: link.get('t'),
+        protectedRoom: link.get('p') === '1',
+      };
+    } else {
+      session = readSession();
+      resumingPage = Boolean(session);
+    }
+    if (!session) return window.location.replace('index.html');
+
+    if (session.protectedRoom && session.password === undefined) {
+      session.password = await askPassword('This room is protected. Enter the password you were given.');
+    }
+    credentials = {
+      authKey: await window.DropLinkSecure.deriveRoomAuthKey(session.secret, session.password || ''),
+      identity: await window.DropLinkSecure.createIdentity(),
+    };
+    connect();
+  }
+
+  function transmit(message) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  }
 
   function connect() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
     setConnectionStatus('connecting', 'Connecting…');
 
-    socket.addEventListener('open', () => {
+    socket.addEventListener('open', async () => {
       reconnectDelay = 500;
-      if (sessionToken) {
-        socket.send(JSON.stringify({ type: 'resume', roomCode, userId: localUserId, token: sessionToken }));
-      } else if (action === 'create') {
-        socket.send(JSON.stringify({ type: 'create-room', username }));
+      if (session.token) {
+        const { roomCode, userId, token } = session;
+        transmit({ type: 'resume', roomCode, userId, token, fresh: resumingPage });
+      } else if (session.ticket) {
+        const intro = await window.DropLinkSecure.sealIntro(session.secret, { name: username });
+        transmit({ type: 'join-room', roomCode: session.roomCode, ticket: session.ticket, intro });
       } else {
-        socket.send(JSON.stringify({ type: 'join-room', roomCode: requestedCode, username }));
+        transmit({ type: 'create-room' });
       }
     });
 
-    socket.addEventListener('message', (event) => handleServerMessage(JSON.parse(event.data)));
+    let queue = Promise.resolve();
+    socket.addEventListener('message', (event) => {
+      queue = queue
+        .then(() => handleServerMessage(JSON.parse(event.data)))
+        .catch((err) => console.error('DropLink:', err));
+    });
 
     socket.addEventListener('close', () => {
       if (leaving) return;
-      // Hosts cut long-lived sockets; peer-to-peer links keep working meanwhile.
       setConnectionStatus('connecting', 'Reconnecting…');
       setTimeout(connect, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 10000);
     });
+  }
 
-    socket.addEventListener('error', () => {
-      setConnectionStatus('disconnected', 'Connection error');
+  function enterRoom(msg) {
+    setConnectionStatus('connected', 'Connected');
+    $('roomCodeValue').textContent = session.roomCode;
+    if (!webrtcManager) {
+      webrtcManager = new window.DropLinkWebRTC.WebRTCManager(socket, session.userId, username, credentials);
+      wireWebrtcEvents();
+    }
+    webrtcManager.socket = socket;
+    roomMembers.set(session.userId, `${username} (you)`);
+    if (msg.policy) applyPolicy(msg.policy);
+    setOwner(msg.owner);
+    joined = true;
+  }
+
+  /** The newcomer (or reloaded page) initiates links to everyone present. */
+  function connectTo(peers) {
+    peers.forEach((peerId) => {
+      if (webrtcManager.peers.has(peerId)) return;
+      roomMembers.set(peerId, 'Connecting…');
+      peerConnState.set(peerId, 'connecting');
+      webrtcManager.connectToPeer(peerId, 'Connecting…', true);
     });
+    renderUserList();
+  }
+
+  function forgetPeer(peerId) {
+    if (webrtcManager) webrtcManager.closePeer(peerId);
+    roomMembers.delete(peerId);
+    peerConnState.delete(peerId);
+    safetyNumbers.delete(peerId);
+    verified.delete(peerId);
+    renderUserList();
+  }
+
+  /** Drop every secret and file held by this tab, then go home. */
+  function wipeAndExit() {
+    leaving = true;
+    sessionStorage.removeItem(SESSION_KEY);
+    if (webrtcManager) webrtcManager.closeAll();
+    objectUrls.splice(0).forEach((url) => URL.revokeObjectURL(url));
+    receivedFiles.length = 0;
+    folderBuckets.clear();
+    credentials = null;
+    session = {}; // late events during navigation must not throw
+    window.location.href = 'index.html';
   }
 
   async function handleServerMessage(msg) {
     switch (msg.type) {
       case 'room-created':
       case 'room-joined': {
-        roomCode = msg.roomCode;
-        localUserId = msg.userId;
-        sessionToken = msg.token;
-        // A refresh should rejoin this room, not create a new one.
-        history.replaceState(null, '', `?action=join&code=${roomCode}&username=${encodeURIComponent(msg.username)}`);
-        setConnectionStatus('connected', 'Connected');
-        renderRoomCode(roomCode);
-        renderQrCode(roomCode);
-
-        // Use the server-sanitized username for our own "you" entry so the
-        // self label always matches what peers see (the URL param is not
-        // trusted — the server is the source of truth for display names).
-        const sanitizedSelfName = msg.username;
-        roomMembers.set(localUserId, `${sanitizedSelfName} (you)`);
-        msg.peers.forEach((p) => roomMembers.set(p.userId, p.username));
-        renderUserList();
-
-        cryptoKey = await window.DropLinkCrypto.deriveRoomKey(roomCode);
-        webrtcManager = new window.DropLinkWebRTC.WebRTCManager(socket, localUserId, sanitizedSelfName, cryptoKey);
-        wireWebrtcEvents();
-
-        // We are the "newcomer" relative to everyone already in the room,
-        // so we initiate the connection to each of them.
-        msg.peers.forEach((p) => {
-          peerConnState.set(p.userId, 'connecting');
-          webrtcManager.connectToPeer(p.userId, p.username, true);
-        });
-        renderUserList();
-
-        if (action === 'create') {
-          toast('Room created. Share the code or QR to invite others.', 'success');
+        Object.assign(session, { roomCode: msg.roomCode, userId: msg.userId, token: msg.token, ticket: undefined });
+        saveSession();
+        enterRoom(msg);
+        connectTo(msg.peers);
+        if (msg.type === 'room-created') {
+          requestInvite();
+          toast('Room created. Share an invitation link or QR code.', 'success');
         }
         break;
       }
 
+      case 'waiting-approval':
+        Object.assign(session, { roomCode: msg.roomCode, userId: msg.userId, token: msg.token, ticket: undefined });
+        saveSession();
+        $('roomCodeValue').textContent = msg.roomCode;
+        setConnectionStatus('connecting', `Waiting for approval (device ${msg.userId.slice(0, 4)})`);
+        break;
+
+      case 'approved':
+        enterRoom(msg);
+        connectTo(msg.peers);
+        toast('The owner let you in', 'success');
+        break;
+
+      case 'denied':
+        toast('The owner declined your request.', 'error');
+        setTimeout(wipeAndExit, 1800);
+        break;
+
       case 'resumed': {
-        setConnectionStatus('connected', 'Connected');
-        if (webrtcManager) webrtcManager.socket = socket;
-        const present = new Set(msg.peers.map((p) => p.userId));
-        roomMembers.forEach((_, userId) => {
-          if (userId === localUserId || present.has(userId)) return;
-          roomMembers.delete(userId);
-          peerConnState.delete(userId);
-          webrtcManager.closePeer(userId);
-        });
-        msg.peers.forEach((p) => {
-          roomMembers.set(p.userId, p.username);
-          if (!webrtcManager.peers.has(p.userId)) webrtcManager.connectToPeer(p.userId, p.username, true);
-        });
-        renderUserList();
+        enterRoom(msg);
+        const present = new Set(msg.peers);
+        Array.from(roomMembers.keys())
+          .filter((id) => id !== session.userId && !present.has(id))
+          .forEach(forgetPeer);
+        connectTo(msg.peers);
+        (msg.requests || []).forEach(showJoinRequest);
+        if (resumingPage && ownerId === session.userId) requestInvite();
+        resumingPage = false;
         break;
       }
 
-      case 'peer-joined': {
-        roomMembers.set(msg.userId, msg.username);
+      case 'peer-joined':
+        roomMembers.set(msg.userId, 'Connecting…');
+        peerConnState.set(msg.userId, 'connecting');
+        removeJoinRequest(msg.userId);
+        renderUserList();
+        break;
+
+      case 'peer-reset':
+        if (webrtcManager) webrtcManager.closePeer(msg.userId);
         peerConnState.set(msg.userId, 'connecting');
         renderUserList();
-        toast(`${msg.username} joined the room`, 'info');
-        // They will initiate the WebRTC offer to us; we just wait for it.
         break;
-      }
 
       case 'peer-left': {
         const name = roomMembers.get(msg.userId);
-        roomMembers.delete(msg.userId);
-        peerConnState.delete(msg.userId);
-        if (webrtcManager) webrtcManager.closePeer(msg.userId);
-        renderUserList();
+        forgetPeer(msg.userId);
         if (name) toast(`${name} left the room`, 'info');
+        // Whoever left must not share keys with what comes next.
+        if (webrtcManager) webrtcManager.rotateKeys();
         break;
       }
 
-      case 'signal': {
-        if (webrtcManager) await webrtcManager.handleSignal(msg.from, msg.username, msg.data);
+      case 'owner-changed':
+        setOwner(msg.owner);
+        if (msg.owner === session.userId) {
+          requestInvite();
+          toast('You are now the room owner', 'info');
+        }
         break;
-      }
+
+      case 'signal':
+        if (webrtcManager) await webrtcManager.handleSignal(msg.from, msg.data);
+        break;
+
+      case 'invite':
+        invite = msg;
+        renderQrCode(inviteUrl());
+        if (copyWhenReady) copyInvite();
+        break;
+
+      case 'policy':
+        applyPolicy(msg.policy);
+        break;
+
+      case 'join-request':
+        await showJoinRequest(msg);
+        break;
+
+      case 'request-withdrawn':
+        removeJoinRequest(msg.userId);
+        break;
+
+      case 'room-destroyed':
+        toast('The room was destroyed', 'error');
+        leaving = true;
+        setTimeout(wipeAndExit, 1200);
+        break;
 
       case 'error': {
-        if (msg.code === 'RESUME_FAILED') {
-          window.location.reload(); // rejoin from the code in the address bar
-          return;
-        }
+        if (msg.code === 'RESUME_FAILED') return wipeAndExit();
         toast(msg.message || 'Something went wrong.', 'error');
-        if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'INVALID_CODE' || msg.code === 'RATE_LIMITED') {
-          setTimeout(() => (window.location.href = 'index.html'), 1800);
+        if (!joined && ['ROOM_NOT_FOUND', 'INVITE_INVALID', 'ROOM_LOCKED', 'RATE_LIMITED'].includes(msg.code)) {
+          leaving = true;
+          setConnectionStatus('disconnected', msg.message);
+          setTimeout(wipeAndExit, 2500);
         }
         break;
       }
@@ -229,13 +361,30 @@
   function wireWebrtcEvents() {
     webrtcManager.addEventListener('peer-status', (e) => {
       const { peerId, state } = e.detail;
-      peerConnState.set(peerId, state === 'connected' ? 'connected' : state === 'failed' || state === 'closed' ? 'disconnected' : 'connecting');
+      // 'connected' is only shown once the encrypted handshake completes.
+      if (state === 'failed' || state === 'closed') peerConnState.set(peerId, 'disconnected');
       renderUserList();
     });
 
     webrtcManager.addEventListener('peer-connected', (e) => {
-      peerConnState.set(e.detail.peerId, 'connected');
+      const { peerId, username: name, safety } = e.detail;
+      roomMembers.set(peerId, name);
+      safetyNumbers.set(peerId, safety);
+      verified.delete(peerId);
+      peerConnState.set(peerId, 'connected');
       renderUserList();
+      toast(`${name} connected securely`, 'success');
+    });
+
+    webrtcManager.addEventListener('peer-rekeyed', (e) => {
+      document.body.dataset.keyEpoch = e.detail.epoch;
+    });
+
+    webrtcManager.addEventListener('peer-rejected', (e) => {
+      peerConnState.set(e.detail.peerId, 'disconnected');
+      roomMembers.set(e.detail.peerId, 'Unverified device');
+      renderUserList();
+      toast('A device failed verification (wrong password or invite). Nothing was shared with it.', 'error');
     });
 
     webrtcManager.addEventListener('peer-disconnected', (e) => {
@@ -279,84 +428,169 @@
     });
   }
 
-  // ---- Room code / QR -----------------------------------------------------
-  function renderRoomCode(code) {
-    if (el.roomCode) el.roomCode.textContent = code;
+  // ---- Invitations ----------------------------------------------------------
+  function inviteUrl() {
+    const parts = new URLSearchParams({ r: session.roomCode, k: session.secret, t: invite.ticket });
+    if (session.protectedRoom) parts.set('p', '1');
+    return `${window.location.origin}/room.html#${parts}`;
   }
 
-  function inviteUrl(code) {
-    return `${window.location.origin}/room.html?action=join&code=${encodeURIComponent(code)}`;
+  function requestInvite() {
+    transmit({ type: 'create-invite', ttlSeconds: Number($('inviteTtl').value), once: $('inviteOnce').checked });
   }
 
-  function renderQrCode(code) {
+  function renderQrCode(url) {
     if (!el.qr || typeof QRCode === 'undefined') return;
-    el.qr.innerHTML = '';
+    el.qr.replaceChildren();
+    el.qr.dataset.invite = url;
     // eslint-disable-next-line no-new
     new QRCode(el.qr, {
-      text: inviteUrl(code),
+      text: url,
       width: 176,
       height: 176,
       colorDark: '#0b0e1a',
       colorLight: '#ffffff',
-      correctLevel: QRCode.CorrectLevel.M,
+      correctLevel: QRCode.CorrectLevel.L,
     });
   }
 
-  if (el.copyBtn) {
-    el.copyBtn.addEventListener('click', async () => {
-      if (!roomCode) return;
-      try {
-        await navigator.clipboard.writeText(roomCode);
-        toast('Room code copied', 'success');
-      } catch (err) {
-        toast('Could not copy — copy it manually.', 'error');
-      }
-    });
+  let clipboardTimer = null;
+  async function copyInvite() {
+    copyWhenReady = false;
+    try {
+      await navigator.clipboard.writeText(inviteUrl());
+    } catch (err) {
+      return toast('Could not copy. Use the QR code instead.', 'error');
+    }
+    clearTimeout(clipboardTimer);
+    const clear = $('clipboardToggle').checked;
+    if (clear) clipboardTimer = setTimeout(() => navigator.clipboard.writeText('').catch(() => {}), 60000);
+    toast(`Invitation copied${clear ? '. Clipboard clears in 60s' : ''}`, 'success');
   }
 
-  const copyLinkBtn = document.getElementById('copyLinkBtn');
-  if (copyLinkBtn) {
-    copyLinkBtn.addEventListener('click', async () => {
-      if (!roomCode) return;
-      try {
-        await navigator.clipboard.writeText(inviteUrl(roomCode));
-        toast('Invite link copied', 'success');
-      } catch (err) {
-        toast('Could not copy — share the room code instead.', 'error');
-      }
-    });
+  $('copyLinkBtn').addEventListener('click', () => {
+    if (invite && invite.expiresAt > Date.now() && !invite.once) return copyInvite();
+    copyWhenReady = true; // one-time and expired links are replaced first
+    requestInvite();
+  });
+  $('newInviteBtn').addEventListener('click', requestInvite);
+  $('inviteTtl').addEventListener('change', requestInvite);
+  $('inviteOnce').addEventListener('change', requestInvite);
+
+  el.qrDownload.addEventListener('click', () => {
+    const canvas = el.qr.querySelector('canvas');
+    if (!canvas) return toast('QR code not ready yet.', 'error');
+    const link = document.createElement('a');
+    link.download = `droplink-${session.roomCode}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  });
+
+  // ---- Owner controls -------------------------------------------------------
+  function setOwner(id) {
+    ownerId = id;
+    $('ownerPanel').hidden = id !== session.userId;
+    renderUserList();
   }
 
-  if (el.qrDownload) {
-    el.qrDownload.addEventListener('click', () => {
-      const canvas = el.qr && el.qr.querySelector('canvas');
-      if (!canvas) return toast('QR code not ready yet.', 'error');
-      const link = document.createElement('a');
-      link.download = `droplink-${roomCode}.png`;
-      link.href = canvas.toDataURL('image/png');
-      link.click();
-    });
+  function applyPolicy({ locked, approval }) {
+    $('lockToggle').checked = locked;
+    $('approvalToggle').checked = approval;
   }
 
-  // ---- User list ------------------------------------------------------
+  $('lockToggle').addEventListener('change', (e) => transmit({ type: 'set-policy', locked: e.target.checked }));
+  $('approvalToggle').addEventListener('change', (e) => transmit({ type: 'set-policy', approval: e.target.checked }));
+  $('rotateBtn').addEventListener('click', () => {
+    if (!webrtcManager || !webrtcManager.getConnectedCount()) return toast('No one to rotate keys with yet.', 'info');
+    webrtcManager.rotateKeys();
+    toast('Encryption keys rotated', 'success');
+  });
+  $('destroyBtn').addEventListener('click', () => {
+    if (window.confirm('Destroy this room for everyone? This cannot be undone.')) transmit({ type: 'destroy-room' });
+  });
+
+  function removeJoinRequest(userId) {
+    const row = $(`request-${userId}`);
+    if (row) row.remove();
+  }
+
+  async function showJoinRequest({ userId, intro }) {
+    let name = 'Unknown device (cannot read its introduction)';
+    try {
+      name = String((await window.DropLinkSecure.openIntro(session.secret, intro)).name).slice(0, MAX_USERNAME_LENGTH);
+    } catch (err) {
+      /* keep the warning label */
+    }
+    removeJoinRequest(userId);
+    const row = document.createElement('li');
+    row.className = 'user-item';
+    row.id = `request-${userId}`;
+    const label = document.createElement('span');
+    label.className = 'user-item__name';
+    label.textContent = `${name} wants to join (device ${userId.slice(0, 4)})`;
+    row.append(label);
+    [['Approve', true], ['Deny', false]].forEach(([text, approve]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'link-btn';
+      button.textContent = text;
+      button.addEventListener('click', () => {
+        transmit({ type: 'decide', userId, approve });
+        removeJoinRequest(userId);
+      });
+      row.append(button);
+    });
+    $('requestList').append(row);
+  }
+
+  // ---- User list and peer verification ----------------------------------
   function renderUserList() {
     if (!el.userList) return;
-    el.userList.innerHTML = '';
+    el.userList.replaceChildren();
 
     roomMembers.forEach((name, userId) => {
-      const isSelf = userId === localUserId;
+      const isSelf = userId === session.userId;
       const state = isSelf ? 'connected' : peerConnState.get(userId) || 'connecting';
 
       const li = document.createElement('li');
       li.className = 'user-item';
       li.innerHTML = `
         <span class="user-item__dot user-item__dot--${state}"></span>
-        <span class="user-item__name">${escapeHtml(name)}</span>
+        <span class="user-item__name">${escapeHtml(name)}${userId === ownerId ? ' · owner' : ''}</span>
       `;
+      const safety = safetyNumbers.get(userId);
+      if (safety && !isSelf) li.append(...verificationControls(userId, safety));
       el.userList.appendChild(li);
     });
 
     if (el.userCount) el.userCount.textContent = String(roomMembers.size);
+  }
+
+  function verificationControls(userId, safety) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = `link-btn verify-btn${verified.has(userId) ? ' is-verified' : ''}`;
+    toggle.textContent = verified.has(userId) ? 'Verified' : 'Verify';
+    toggle.addEventListener('click', () => {
+      if (!openSafety.delete(userId)) openSafety.add(userId);
+      renderUserList();
+    });
+    if (!openSafety.has(userId)) return [toggle];
+
+    const panel = document.createElement('div');
+    panel.className = 'safety';
+    panel.innerHTML = `Compare this number with theirs over a call or in person:<code>${escapeHtml(safety)}</code>`;
+    const confirm = document.createElement('button');
+    confirm.type = 'button';
+    confirm.className = 'link-btn';
+    confirm.textContent = 'They match';
+    confirm.addEventListener('click', () => {
+      verified.add(userId);
+      openSafety.delete(userId);
+      renderUserList();
+    });
+    panel.append(confirm);
+    return [toggle, panel];
   }
 
   function escapeHtml(str) {
@@ -366,32 +600,31 @@
   }
 
   // ---- File sending: drag & drop + pickers -------------------------------
-  function sendFiles(fileList) {
+  async function sendPathedFiles(items) {
     if (!webrtcManager || webrtcManager.getConnectedCount() === 0) {
-      toast('No one is connected yet — share the room code first.', 'error');
+      toast('No one is connected yet. Share an invitation first.', 'error');
       return;
     }
-    Array.from(fileList).forEach((file) => {
-      // Folder drag-and-drop: the browser sets webkitRelativePath on files
-      // dropped from a folder (or picked via the folder input), so folder
-      // reconstruction works identically for drag-drop and the picker.
-      const relPath = file.webkitRelativePath || null;
-      const transferId = webrtcManager.sendFileToAll(file, relPath);
-      ensureTransferRow(transferId, { name: relPath || file.name, size: file.size, direction: 'send' });
-    });
+    for (const item of items) {
+      let { file, path } = item;
+      if ($('scrubToggle').checked) {
+        try {
+          ({ file, path } = await window.DropLinkPrivacy.scrub(file, path));
+        } catch (err) {
+          toast(`${err.message}. It was not sent.`, 'error');
+          continue;
+        }
+      }
+      const transferId = webrtcManager.sendFileToAll(file, path);
+      ensureTransferRow(transferId, { name: path || file.name, size: file.size, direction: 'send' });
+    }
   }
 
-  function sendFolder(fileList) {
-    if (!webrtcManager || webrtcManager.getConnectedCount() === 0) {
-      toast('No one is connected yet — share the room code first.', 'error');
-      return;
-    }
-    Array.from(fileList).forEach((file) => {
-      const relPath = file.webkitRelativePath || file.name;
-      const transferId = webrtcManager.sendFileToAll(file, relPath);
-      ensureTransferRow(transferId, { name: relPath, size: file.size, direction: 'send' });
-    });
-  }
+  // webkitRelativePath is set for folder picks, so ZIP reconstruction works.
+  const sendFiles = (fileList) =>
+    sendPathedFiles(Array.from(fileList, (file) => ({ file, path: file.webkitRelativePath || null })));
+  const sendFolder = (fileList) =>
+    sendPathedFiles(Array.from(fileList, (file) => ({ file, path: file.webkitRelativePath || file.name })));
 
   /** Recursively gather { file, path } from a FileSystemEntry. */
   async function collectEntry(entry, prefix, out) {
@@ -408,17 +641,6 @@
       if (!batch.length) break;
       for (const child of batch) await collectEntry(child, path, out);
     }
-  }
-
-  function sendPathedFiles(items) {
-    if (!webrtcManager || webrtcManager.getConnectedCount() === 0) {
-      toast('No one is connected yet — share the room code first.', 'error');
-      return;
-    }
-    items.forEach(({ file, path }) => {
-      const transferId = webrtcManager.sendFileToAll(file, path);
-      ensureTransferRow(transferId, { name: path || file.name, size: file.size, direction: 'send' });
-    });
   }
 
   if (el.fileInput) {
@@ -561,6 +783,7 @@
       thumb.className = 'received-item__thumb';
       thumb.alt = '';
       thumb.src = URL.createObjectURL(blob);
+      objectUrls.push(thumb.src);
       item.prepend(thumb);
     }
     el.receivedList.prepend(item);
@@ -599,7 +822,7 @@
       taken.add(path);
       zip.file(path, blob);
     });
-    downloadBlob(await zip.generateAsync({ type: 'blob' }), `droplink-${roomCode}.zip`);
+    downloadBlob(await zip.generateAsync({ type: 'blob' }), `droplink-${session.roomCode}.zip`);
   });
 
   let jsZipPromise = null;
@@ -726,19 +949,21 @@
   // ---- Leaving --------------------------------------------------------
   if (el.leaveBtn) {
     el.leaveBtn.addEventListener('click', () => {
-      window.location.href = 'index.html';
+      leaving = true;
+      transmit({ type: 'leave-room' });
+      wipeAndExit();
     });
   }
 
+  // A reload keeps the membership (it resumes); closing the tab lets the
+  // server's short grace period expire.
   window.addEventListener('beforeunload', () => {
     leaving = true;
-    try {
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'leave-room' }));
-      }
-      if (webrtcManager) webrtcManager.closeAll();
-    } catch (err) {
-      /* best effort */
-    }
+    if (webrtcManager) webrtcManager.closeAll();
+  });
+
+  start().catch((err) => {
+    console.error('DropLink:', err);
+    toast('This invitation link is damaged.', 'error');
   });
 })();
