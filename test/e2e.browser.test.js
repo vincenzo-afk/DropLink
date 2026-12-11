@@ -31,12 +31,18 @@ async function newPage(name) {
     // Requests to a remote host occasionally stall for 10-25 seconds; give them room.
     page.setDefaultNavigationTimeout(90000);
     page.setDefaultTimeout(60000);
+    const goto = page.goto.bind(page);
+    page.goto = (url, options) => goto(url, options).catch((err) => {
+      if (!/net::ERR_/.test(err.message)) throw err;
+      return goto(url, options); // one retry when the network drops the connection
+    });
   }
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(e.message));
   page.on('console', (m) => /Content Security Policy/i.test(m.text()) && page.errors.push(m.text()));
   page.on('dialog', (d) => d.accept());
   await page.addInitScript((name) => {
+    if (!location.protocol.startsWith('http')) return; // e.g. Chrome's network error page
     if (name) localStorage.setItem('droplink:username', name);
     if (!localStorage.getItem('droplink:autoAccept')) localStorage.setItem('droplink:autoAccept', '1');
     // Record signaling sockets and everything sent to the server.
