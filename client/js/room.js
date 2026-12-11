@@ -78,8 +78,13 @@
   const safetyNumbers = new Map();
   const verified = new Set();
   const openSafety = new Set();
-  const folderBuckets = new Map();
-  const objectUrls = [];
+  const roster = new Map(); // userId -> { perms, guest }
+  const routes = new Map(); // userId -> 'local' | 'direct' | 'relay'
+  const openMembers = new Set(); // rows with owner controls expanded
+  const retries = new Map();
+  let files = null;
+  let policy = { chat: true };
+  let isGuest = false;
   const $ = (id) => document.getElementById(id);
 
   function setConnectionStatus(state, text) {
@@ -98,9 +103,21 @@
   }
 
   // The password is deliberately not stored: a reload asks for it again.
+  // Guests get no stored credentials at all.
   function saveSession() {
+    if (isGuest) return sessionStorage.removeItem(SESSION_KEY);
     const { roomCode, secret, userId, token, protectedRoom } = session;
     sessionStorage.setItem(SESSION_KEY, JSON.stringify({ roomCode, secret, userId, token, protectedRoom }));
+  }
+
+  /** Random id used only so an owner's "block" can recognise this browser. */
+  function deviceId() {
+    let id = localStorage.getItem('droplink:device');
+    if (!id) {
+      id = window.DropLinkSecure.createSecret();
+      localStorage.setItem('droplink:device', id);
+    }
+    return id;
   }
 
   function askPassword(text) {
@@ -169,9 +186,9 @@
         transmit({ type: 'resume', roomCode, userId, token, fresh: resumingPage });
       } else if (session.ticket) {
         const intro = await window.DropLinkSecure.sealIntro(session.secret, { name: username });
-        transmit({ type: 'join-room', roomCode: session.roomCode, ticket: session.ticket, intro });
+        transmit({ type: 'join-room', roomCode: session.roomCode, ticket: session.ticket, intro, device: deviceId() });
       } else {
-        transmit({ type: 'create-room' });
+        transmit({ type: 'create-room', device: deviceId() });
       }
     });
 
@@ -196,9 +213,15 @@
     if (!webrtcManager) {
       webrtcManager = new window.DropLinkWebRTC.WebRTCManager(socket, session.userId, username, credentials);
       wireWebrtcEvents();
+      setupFiles();
     }
     webrtcManager.socket = socket;
     roomMembers.set(session.userId, `${username} (you)`);
+    if (msg.roster) {
+      roster.clear();
+      Object.entries(msg.roster).forEach(([id, member]) => roster.set(id, member));
+    }
+    ownerId = msg.owner;
     if (msg.policy) applyPolicy(msg.policy);
     setOwner(msg.owner);
     joined = true;
@@ -216,22 +239,24 @@
   }
 
   function forgetPeer(peerId) {
+    if (files) files.manager.peerGone(peerId);
+    roster.delete(peerId);
+    routes.delete(peerId);
     if (webrtcManager) webrtcManager.closePeer(peerId);
     roomMembers.delete(peerId);
     peerConnState.delete(peerId);
     safetyNumbers.delete(peerId);
     verified.delete(peerId);
     renderUserList();
+    if (files) files.renderRecipients();
   }
 
   /** Drop every secret and file held by this tab, then go home. */
-  function wipeAndExit() {
+  async function wipeAndExit() {
     leaving = true;
     sessionStorage.removeItem(SESSION_KEY);
     if (webrtcManager) webrtcManager.closeAll();
-    objectUrls.splice(0).forEach((url) => URL.revokeObjectURL(url));
-    receivedFiles.length = 0;
-    folderBuckets.clear();
+    if (files) await files.wipe().catch(() => {});
     credentials = null;
     session = {}; // late events during navigation must not throw
     window.location.href = 'index.html';
@@ -242,6 +267,7 @@
       case 'room-created':
       case 'room-joined': {
         Object.assign(session, { roomCode: msg.roomCode, userId: msg.userId, token: msg.token, ticket: undefined });
+        isGuest = Boolean(msg.guest);
         saveSession();
         enterRoom(msg);
         connectTo(msg.peers);
@@ -260,6 +286,8 @@
         break;
 
       case 'approved':
+        isGuest = Boolean(msg.guest);
+        saveSession();
         enterRoom(msg);
         connectTo(msg.peers);
         toast('The owner let you in', 'success');
@@ -278,12 +306,13 @@
           .forEach(forgetPeer);
         connectTo(msg.peers);
         (msg.requests || []).forEach(showJoinRequest);
-        if (resumingPage && ownerId === session.userId) requestInvite();
+        if (resumingPage && mayInvite()) requestInvite();
         resumingPage = false;
         break;
       }
 
       case 'peer-joined':
+        if (msg.member) roster.set(msg.userId, msg.member);
         roomMembers.set(msg.userId, 'Connecting…');
         peerConnState.set(msg.userId, 'connecting');
         removeJoinRequest(msg.userId);
@@ -291,6 +320,7 @@
         break;
 
       case 'peer-reset':
+        if (files) files.manager.peerGone(msg.userId, 'in');
         if (webrtcManager) webrtcManager.closePeer(msg.userId);
         peerConnState.set(msg.userId, 'connecting');
         renderUserList();
@@ -299,7 +329,7 @@
       case 'peer-left': {
         const name = roomMembers.get(msg.userId);
         forgetPeer(msg.userId);
-        if (name) toast(`${name} left the room`, 'info');
+        if (name) toast(`${name} ${msg.kicked ? 'was removed' : 'left the room'}`, 'info');
         // Whoever left must not share keys with what comes next.
         if (webrtcManager) webrtcManager.rotateKeys();
         break;
@@ -323,6 +353,24 @@
         if (copyWhenReady) copyInvite();
         break;
 
+      case 'permissions': {
+        const member = roster.get(msg.userId);
+        if (member) member.perms = msg.perms;
+        if (msg.userId === session.userId) {
+          applyPermissions();
+          if (mayInvite()) requestInvite();
+          toast('The owner changed your permissions', 'info');
+        }
+        renderUserList();
+        break;
+      }
+
+      case 'kicked':
+        toast(msg.blocked ? 'You were blocked from this room.' : 'You were removed from this room.', 'error');
+        leaving = true;
+        setTimeout(wipeAndExit, 1500);
+        break;
+
       case 'policy':
         applyPolicy(msg.policy);
         break;
@@ -336,7 +384,7 @@
         break;
 
       case 'room-destroyed':
-        toast('The room was destroyed', 'error');
+        toast(msg.reason === 'expired' ? 'The room has expired' : 'The room was destroyed', 'error');
         leaving = true;
         setTimeout(wipeAndExit, 1200);
         break;
@@ -344,7 +392,7 @@
       case 'error': {
         if (msg.code === 'RESUME_FAILED') return wipeAndExit();
         toast(msg.message || 'Something went wrong.', 'error');
-        if (!joined && ['ROOM_NOT_FOUND', 'INVITE_INVALID', 'ROOM_LOCKED', 'RATE_LIMITED'].includes(msg.code)) {
+        if (!joined && ['ROOM_NOT_FOUND', 'INVITE_INVALID', 'ROOM_LOCKED', 'RATE_LIMITED', 'BLOCKED', 'ROOM_FULL'].includes(msg.code)) {
           leaving = true;
           setConnectionStatus('disconnected', msg.message);
           setTimeout(wipeAndExit, 2500);
@@ -372,7 +420,11 @@
       safetyNumbers.set(peerId, safety);
       verified.delete(peerId);
       peerConnState.set(peerId, 'connected');
+      retries.delete(peerId);
       renderUserList();
+      files.renderRecipients();
+      files.manager.peerReady(peerId);
+      refreshRoutes();
       toast(`${name} connected securely`, 'success');
     });
 
@@ -388,13 +440,21 @@
     });
 
     webrtcManager.addEventListener('peer-disconnected', (e) => {
-      peerConnState.set(e.detail.peerId, 'disconnected');
+      const { peerId } = e.detail;
+      peerConnState.set(peerId, 'disconnected');
+      files.manager.peerLost(peerId);
+      files.renderRecipients();
       renderUserList();
+      scheduleReconnect(peerId);
     });
+    webrtcManager.addEventListener('file-message', (e) => files.manager.handle(e.detail.peerId, e.detail.msg));
+    webrtcManager.addEventListener('bytes', (e) => files.manager.handleBytes(e.detail.peerId, e.detail.bytes));
 
-    webrtcManager.addEventListener('typing', (e) => showTyping(e.detail.username));
+    webrtcManager.addEventListener('typing', (e) => mayHear(e.detail.peerId) && showTyping(e.detail.username));
 
     webrtcManager.addEventListener('chat-message', (e) => {
+      // Permissions are enforced by every receiver, not just the sender's UI.
+      if (!mayHear(e.detail.peerId)) return;
       hideTyping();
       window.DropLinkChat.renderMessage(el.chatMessages, {
         username: e.detail.username,
@@ -404,28 +464,53 @@
       });
     });
 
-    webrtcManager.addEventListener('file-incoming', (e) => {
-      ensureTransferRow(e.detail.transferId, {
-        name: e.detail.name,
-        size: e.detail.size,
-        direction: 'receive',
-        peerId: e.detail.peerId,
-      });
-    });
+  }
 
-    webrtcManager.addEventListener('file-progress', (e) => {
-      updateTransferRow(e.detail);
-    });
+  // ---- Files, reconnection and routes ---------------------------------------
+  const connectedPeers = () =>
+    Array.from(webrtcManager.peers.entries())
+      .filter(([, peer]) => peer.connected)
+      .map(([id, peer]) => ({ id, name: peer.username }));
 
-    webrtcManager.addEventListener('file-complete', (e) => {
-      completeTransferRow(e.detail.transferId);
-      if (e.detail.folderPath) {
-        addToFolderBucket(e.detail);
-      } else {
-        addReceivedFile(e.detail);
+  const mayHear = (peerId) => policy.chat !== false && roster.get(peerId)?.perms.chat !== false;
+  const may = (name) => session.userId === ownerId || roster.get(session.userId)?.perms[name] !== false;
+  const mayInvite = () => session.userId === ownerId || roster.get(session.userId)?.perms.invite === true;
+
+  function setupFiles() {
+    files = window.DropLinkFiles.create({
+      link: webrtcManager,
+      toast,
+      getPeers: connectedPeers,
+      nameOf: (peerId) => roomMembers.get(peerId) || 'someone',
+      maySend: (peerId) => roster.get(peerId)?.perms.send !== false,
+      canSend: () => may('send'),
+      roomCode: () => session.roomCode,
+    });
+    setInterval(refreshRoutes, 3000);
+  }
+
+  /** A failed link to someone still in the room is rebuilt, with backoff. */
+  function scheduleReconnect(peerId) {
+    const attempt = retries.get(peerId) || 0;
+    if (leaving || attempt >= 5 || session.userId > peerId) return;
+    retries.set(peerId, attempt + 1);
+    setTimeout(() => {
+      if (leaving || !roomMembers.has(peerId) || webrtcManager.peers.get(peerId)?.connected) return;
+      webrtcManager.closePeer(peerId);
+      connectTo([peerId]);
+    }, 1500 * 2 ** attempt);
+  }
+
+  async function refreshRoutes() {
+    let changed = false;
+    for (const peerId of webrtcManager.peers.keys()) {
+      const route = await webrtcManager.route(peerId).catch(() => null);
+      if (route && routes.get(peerId) !== route) {
+        routes.set(peerId, route);
+        changed = true;
       }
-      toast(`Received "${e.detail.name}"`, 'success');
-    });
+    }
+    if (changed) renderUserList();
   }
 
   // ---- Invitations ----------------------------------------------------------
@@ -436,7 +521,12 @@
   }
 
   function requestInvite() {
-    transmit({ type: 'create-invite', ttlSeconds: Number($('inviteTtl').value), once: $('inviteOnce').checked });
+    transmit({
+      type: 'create-invite',
+      ttlSeconds: Number($('inviteTtl').value),
+      once: $('inviteOnce').checked,
+      guest: $('inviteGuest').checked,
+    });
   }
 
   function renderQrCode(url) {
@@ -476,6 +566,7 @@
   $('newInviteBtn').addEventListener('click', requestInvite);
   $('inviteTtl').addEventListener('change', requestInvite);
   $('inviteOnce').addEventListener('change', requestInvite);
+  $('inviteGuest').addEventListener('change', requestInvite);
 
   el.qrDownload.addEventListener('click', () => {
     const canvas = el.qr.querySelector('canvas');
@@ -490,14 +581,37 @@
   function setOwner(id) {
     ownerId = id;
     $('ownerPanel').hidden = id !== session.userId;
+    applyPermissions();
     renderUserList();
   }
 
-  function applyPolicy({ locked, approval }) {
-    $('lockToggle').checked = locked;
-    $('approvalToggle').checked = approval;
+  function applyPermissions() {
+    $('invitePanel').hidden = !mayInvite();
+    const chat = policy.chat !== false && may('chat');
+    el.chatInput.disabled = !chat;
+    el.chatInput.placeholder = chat ? 'Message this room…' : 'Chat is turned off';
+    el.chatForm.querySelector('button').disabled = !chat;
+    $('pickFilesBtn').disabled = $('pickFolderBtn').disabled = !may('send');
   }
 
+  function applyPolicy(next) {
+    policy = next;
+    $('lockToggle').checked = policy.locked;
+    $('approvalToggle').checked = policy.approval;
+    $('chatToggle').checked = policy.chat;
+    $('maxSelect').value = String(policy.maxParticipants);
+    if (!policy.expiresAt) $('lifetimeSelect').value = '0';
+    $('roomExpiry').hidden = !policy.expiresAt;
+    if (policy.expiresAt) {
+      const time = new Date(policy.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      $('roomExpiry').textContent = `Room closes at ${time}`;
+    }
+    applyPermissions();
+  }
+
+  $('chatToggle').addEventListener('change', (e) => transmit({ type: 'set-policy', chat: e.target.checked }));
+  $('maxSelect').addEventListener('change', (e) => transmit({ type: 'set-policy', maxParticipants: Number(e.target.value) }));
+  $('lifetimeSelect').addEventListener('change', (e) => transmit({ type: 'set-policy', lifetimeSeconds: Number(e.target.value) }));
   $('lockToggle').addEventListener('change', (e) => transmit({ type: 'set-policy', locked: e.target.checked }));
   $('approvalToggle').addEventListener('change', (e) => transmit({ type: 'set-policy', approval: e.target.checked }));
   $('rotateBtn').addEventListener('click', () => {
@@ -554,16 +668,56 @@
 
       const li = document.createElement('li');
       li.className = 'user-item';
+      const route = { local: 'direct (local network)', direct: 'direct P2P', relay: 'relayed' }[routes.get(userId)];
+      const tags = [userId === ownerId && 'owner', roster.get(userId)?.guest && 'guest', !isSelf && route].filter(Boolean);
       li.innerHTML = `
         <span class="user-item__dot user-item__dot--${state}"></span>
-        <span class="user-item__name">${escapeHtml(name)}${userId === ownerId ? ' · owner' : ''}</span>
+        <span class="user-item__name">${escapeHtml(name)} <span class="badge">${tags.join(' · ')}</span></span>
       `;
       const safety = safetyNumbers.get(userId);
       if (safety && !isSelf) li.append(...verificationControls(userId, safety));
+      if (!isSelf && ownerId === session.userId && roster.has(userId)) li.append(...memberControls(userId));
       el.userList.appendChild(li);
     });
 
     if (el.userCount) el.userCount.textContent = String(roomMembers.size);
+  }
+
+  function memberControls(userId) {
+    const action = (text, onClick, className = 'link-btn') => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.textContent = text;
+      button.addEventListener('click', onClick);
+      return button;
+    };
+    const toggle = action('Manage', () => {
+      if (!openMembers.delete(userId)) openMembers.add(userId);
+      renderUserList();
+    }, 'link-btn manage-btn');
+    if (!openMembers.has(userId)) return [toggle];
+
+    const panel = document.createElement('div');
+    panel.className = 'member-controls';
+    const { perms, guest } = roster.get(userId);
+    [['send', 'Send files'], ['chat', 'Chat'], ['invite', 'Invite']].forEach(([key, text]) => {
+      const label = document.createElement('label');
+      label.className = 'check';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.dataset.perm = key;
+      box.checked = perms[key];
+      box.disabled = guest && key === 'invite';
+      box.addEventListener('change', () => transmit({ type: 'set-permissions', userId, perms: { [key]: box.checked } }));
+      label.append(box, document.createTextNode(text));
+      panel.append(label);
+    });
+    panel.append(
+      action('Kick', () => transmit({ type: 'kick', userId, block: false }), 'link-btn kick-btn'),
+      action('Block', () => transmit({ type: 'kick', userId, block: true }), 'link-btn block-btn')
+    );
+    return [toggle, panel];
   }
 
   function verificationControls(userId, safety) {
@@ -597,301 +751,6 @@
     const div = document.createElement('div');
     div.textContent = str;
     return div.innerHTML;
-  }
-
-  // ---- File sending: drag & drop + pickers -------------------------------
-  async function sendPathedFiles(items) {
-    if (!webrtcManager || webrtcManager.getConnectedCount() === 0) {
-      toast('No one is connected yet. Share an invitation first.', 'error');
-      return;
-    }
-    for (const item of items) {
-      let { file, path } = item;
-      if ($('scrubToggle').checked) {
-        try {
-          ({ file, path } = await window.DropLinkPrivacy.scrub(file, path));
-        } catch (err) {
-          toast(`${err.message}. It was not sent.`, 'error');
-          continue;
-        }
-      }
-      const transferId = webrtcManager.sendFileToAll(file, path);
-      ensureTransferRow(transferId, { name: path || file.name, size: file.size, direction: 'send' });
-    }
-  }
-
-  // webkitRelativePath is set for folder picks, so ZIP reconstruction works.
-  const sendFiles = (fileList) =>
-    sendPathedFiles(Array.from(fileList, (file) => ({ file, path: file.webkitRelativePath || null })));
-  const sendFolder = (fileList) =>
-    sendPathedFiles(Array.from(fileList, (file) => ({ file, path: file.webkitRelativePath || file.name })));
-
-  /** Recursively gather { file, path } from a FileSystemEntry. */
-  async function collectEntry(entry, prefix, out) {
-    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isFile) {
-      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
-      out.push({ file, path: prefix ? path : null });
-      return;
-    }
-    const reader = entry.createReader();
-    // readEntries returns results in batches; keep reading until empty.
-    for (;;) {
-      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-      if (!batch.length) break;
-      for (const child of batch) await collectEntry(child, path, out);
-    }
-  }
-
-  if (el.fileInput) {
-    el.fileInput.addEventListener('change', (e) => {
-      sendFiles(e.target.files);
-      e.target.value = '';
-    });
-  }
-
-  if (el.folderInput) {
-    el.folderInput.addEventListener('change', (e) => {
-      sendFolder(e.target.files);
-      e.target.value = '';
-    });
-  }
-
-  // Picker buttons sit inside the clickable drop zone: stop the bubble so the
-  // zone doesn't also open the file dialog.
-  [['pickFilesBtn', el.fileInput], ['pickFolderBtn', el.folderInput]].forEach(([id, input]) => {
-    document.getElementById(id).addEventListener('click', (e) => {
-      e.stopPropagation();
-      input.click();
-    });
-  });
-  [el.fileInput, el.folderInput].forEach((input) => input.addEventListener('click', (e) => e.stopPropagation()));
-
-  // A file dropped outside the zone must not make the browser navigate away
-  // (which would end the session), so the whole page accepts drops.
-  if (el.dropZone) {
-    ['dragenter', 'dragover'].forEach((evt) =>
-      document.addEventListener(evt, (e) => {
-        if (!e.dataTransfer || !e.dataTransfer.types.includes('Files')) return;
-        e.preventDefault();
-        el.dropZone.classList.add('is-dragging');
-      })
-    );
-    document.addEventListener('dragleave', (e) => {
-      if (!e.relatedTarget) el.dropZone.classList.remove('is-dragging'); // left the window
-    });
-    document.addEventListener('drop', async (e) => {
-      el.dropZone.classList.remove('is-dragging');
-      const dt = e.dataTransfer;
-      if (!dt || !dt.types.includes('Files')) return;
-      e.preventDefault();
-      // Dropped folders show up in dt.files as empty, path-less entries, so
-      // walk the FileSystem entries instead. Entries must be grabbed
-      // synchronously: dt.items is cleared once this handler yields.
-      const entries = Array.from(dt.items || [])
-        .map((item) => (item.kind === 'file' && item.webkitGetAsEntry ? item.webkitGetAsEntry() : null))
-        .filter(Boolean);
-      if (!entries.some((entry) => entry.isDirectory)) {
-        if (dt.files.length) sendFiles(dt.files);
-        return;
-      }
-      try {
-        const collected = [];
-        for (const entry of entries) await collectEntry(entry, '', collected);
-        sendPathedFiles(collected);
-      } catch (err) {
-        toast('Could not read the dropped folder.', 'error');
-      }
-    });
-    el.dropZone.addEventListener('click', () => el.fileInput && el.fileInput.click());
-  }
-
-  // ---- Transfer progress UI ---------------------------------------------
-  function formatBytes(bytes) {
-    if (!bytes) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-    return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-  }
-
-  function formatSpeed(bps) {
-    return `${formatBytes(bps)}/s`;
-  }
-
-  function ensureTransferRow(transferId, { name, size, direction }) {
-    if (!el.transferList) return;
-    if (document.getElementById(`transfer-${transferId}`)) return;
-
-    const row = document.createElement('div');
-    row.className = 'transfer-row';
-    row.id = `transfer-${transferId}`;
-    row.innerHTML = `
-      <div class="transfer-row__info">
-        <span class="transfer-row__icon">${direction === 'send' ? '↑' : '↓'}</span>
-        <span class="transfer-row__name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-        <span class="transfer-row__stats">${formatBytes(size)}</span>
-      </div>
-      <div class="transfer-row__bar"><div class="transfer-row__fill"></div></div>
-      <div class="transfer-row__meta">
-        <span class="transfer-row__percent">0%</span>
-        <span class="transfer-row__speed"></span>
-      </div>
-    `;
-    el.transferList.prepend(row);
-  }
-
-  function updateTransferRow(detail) {
-    const row = document.getElementById(`transfer-${detail.transferId}`);
-    if (!row) return;
-    const pct = detail.totalBytes ? Math.min(100, Math.round((detail.bytesTransferred / detail.totalBytes) * 100)) : 0;
-    row.querySelector('.transfer-row__fill').style.width = `${pct}%`;
-    row.querySelector('.transfer-row__percent').textContent = `${pct}%`;
-    row.querySelector('.transfer-row__speed').textContent = formatSpeed(detail.speedBps);
-  }
-
-  function completeTransferRow(transferId) {
-    const row = document.getElementById(`transfer-${transferId}`);
-    if (!row) return;
-    row.classList.add('transfer-row--done');
-    row.querySelector('.transfer-row__percent').textContent = 'Done';
-  }
-
-  // ---- Received files -----------------------------------------------------
-  function downloadBlob(blob, filename) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  function addReceivedFile({ name, blob, size }) {
-    if (!el.receivedList) return;
-    const item = document.createElement('div');
-    item.className = 'received-item';
-    item.innerHTML = `
-      <span class="received-item__name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-      <span class="received-item__size">${formatBytes(size)}</span>
-      <button type="button" class="btn btn--ghost btn--small">Download</button>
-    `;
-    item.querySelector('button').addEventListener('click', () => downloadBlob(blob, name));
-    if (/^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(blob.type)) {
-      const thumb = document.createElement('img');
-      thumb.className = 'received-item__thumb';
-      thumb.alt = '';
-      thumb.src = URL.createObjectURL(blob);
-      objectUrls.push(thumb.src);
-      item.prepend(thumb);
-    }
-    el.receivedList.prepend(item);
-    receivedFiles.push({ name, blob });
-    updateDownloadAll();
-  }
-
-  const receivedFiles = []; // { name, blob } in arrival order
-  const downloadAllBtn = document.getElementById('downloadAllBtn');
-
-  function updateDownloadAll() {
-    downloadAllBtn.hidden = receivedFiles.length < 2;
-  }
-
-  /** Keep every file in an archive even when names collide. */
-  function uniquePath(taken, path) {
-    if (!taken.has(path)) return path;
-    const dot = path.lastIndexOf('.');
-    const stem = dot > path.lastIndexOf('/') + 1 ? path.slice(0, dot) : path;
-    const ext = path.slice(stem.length);
-    let k = 1;
-    while (taken.has(`${stem}-${k}${ext}`)) k += 1;
-    return `${stem}-${k}${ext}`;
-  }
-
-  downloadAllBtn.addEventListener('click', async () => {
-    try {
-      await loadJsZip();
-    } catch (err) {
-      return toast('Zip library unavailable.', 'error');
-    }
-    const zip = new JSZip();
-    const taken = new Set();
-    receivedFiles.forEach(({ name, blob }) => {
-      const path = uniquePath(taken, name);
-      taken.add(path);
-      zip.file(path, blob);
-    });
-    downloadBlob(await zip.generateAsync({ type: 'blob' }), `droplink-${session.roomCode}.zip`);
-  });
-
-  let jsZipPromise = null;
-  function loadJsZip() {
-    if (!jsZipPromise) {
-      jsZipPromise = new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = 'vendor/jszip.min.js';
-        script.onload = resolve;
-        script.onerror = () => {
-          jsZipPromise = null; // allow a retry
-          script.remove();
-          reject(new Error('jszip failed to load'));
-        };
-        document.head.appendChild(script);
-      });
-    }
-    return jsZipPromise;
-  }
-
-  function addToFolderBucket({ peerId, folderPath, blob, name }) {
-    if (!el.receivedList) return;
-    const topFolder = folderPath.split('/')[0];
-    const key = `${peerId}::${topFolder}`;
-    const innerPath = folderPath.split('/').slice(1).join('/') || name;
-
-    let bucket = folderBuckets.get(key);
-    if (!bucket) {
-      const item = document.createElement('div');
-      item.className = 'received-item received-item--folder';
-      item.innerHTML = `
-        <span class="received-item__name">📁 ${escapeHtml(topFolder)}</span>
-        <span class="received-item__size folder-count">1 file</span>
-        <button type="button" class="btn btn--ghost btn--small">Download .zip</button>
-      `;
-      const files = new Map();
-      const countEl = item.querySelector('.folder-count');
-      item.querySelector('button').addEventListener('click', async () => {
-        try {
-          await loadJsZip();
-        } catch (err) {
-          return toast('Zip library unavailable.', 'error');
-        }
-        const zip = new JSZip();
-        const folder = zip.folder(topFolder);
-        files.forEach((fileBlob, relPath) => folder.file(relPath, fileBlob));
-        const content = await zip.generateAsync({ type: 'blob' });
-        downloadBlob(content, `${topFolder}.zip`);
-      });
-      el.receivedList.prepend(item);
-      bucket = { files, countEl };
-      folderBuckets.set(key, bucket);
-    }
-
-    // De-duplicate: if two sends produce the same relative path (e.g. the
-    // same folder dragged twice), keep both files under a suffixed name so
-    // the ZIP contents always match the displayed file count — the previous
-    // last-wins behavior showed "2 files" while the ZIP held 4.
-    let finalPath = innerPath;
-    if (bucket.files.has(finalPath)) {
-      const dot = finalPath.lastIndexOf('.');
-      const stem = dot > 0 ? finalPath.slice(0, dot) : finalPath;
-      const ext = dot > 0 ? finalPath.slice(dot) : '';
-      let k = 1;
-      while (bucket.files.has(`${stem}-${k}${ext}`)) k += 1;
-      finalPath = `${stem}-${k}${ext}`;
-    }
-    bucket.files.set(finalPath, blob);
-    bucket.countEl.textContent = `${bucket.files.size} file${bucket.files.size === 1 ? '' : 's'}`;
   }
 
   // ---- Chat ---------------------------------------------------------------
@@ -929,21 +788,6 @@
     if (!webrtcManager || !el.chatInput.value || Date.now() - lastTypingSent < 1500) return;
     lastTypingSent = Date.now();
     webrtcManager.sendTyping();
-  });
-
-  // Paste a screenshot or copied file anywhere to send it. Text pastes are
-  // left alone so the chat box works as usual.
-  document.addEventListener('paste', (e) => {
-    const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
-    if (!files.length) return;
-    e.preventDefault();
-    sendFiles(
-      files.map((file) =>
-        file.name === 'image.png'
-          ? new File([file], `pasted-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`, { type: file.type })
-          : file
-      )
-    );
   });
 
   // ---- Leaving --------------------------------------------------------

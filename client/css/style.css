@@ -673,3 +673,25 @@ button, input { font-family: inherit; }
 .safety { width: 100%; color: var(--text-secondary); font-size: 0.75rem; }
 .safety code { display: block; margin: 4px 0; color: var(--text-primary); font-family: var(--font-mono); }
 #requestList:empty { display: none; }
+
+/* ---------- Queues, folders, previews ---------- */
+
+.panel__header { flex-wrap: wrap; gap: 8px; }
+.panel__tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
+.input--inline { width: auto; height: 28px; padding: 0 6px; font-size: 0.75rem; }
+#incomingList:empty::before { content: 'Files offered to you appear here'; }
+#outgoingList:empty::before { content: 'Nothing being sent'; }
+.transfer-row__actions { display: flex; gap: 10px; }
+.recipients { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--text-secondary); font-size: 0.8125rem; }
+.received-item--folder { flex-direction: column; align-items: stretch; }
+.folder-head, .folder-file { display: flex; align-items: center; gap: 10px; }
+.folder-files { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; padding-left: 8px; }
+.folder-file input { accent-color: var(--accent); }
+.modal--wide { width: min(760px, 100%); max-height: 90vh; }
+.preview-body { display: flex; justify-content: center; overflow: auto; }
+.preview-body img, .preview-body video { max-width: 100%; max-height: 70vh; border-radius: var(--radius-md); }
+.preview-body audio { width: 100%; }
+.preview-body pre { width: 100%; margin: 0; white-space: pre-wrap; font-family: var(--font-mono); font-size: 0.8125rem; }
+.member-controls { display: flex; flex-wrap: wrap; gap: 8px 12px; width: 100%; padding-top: 4px; }
+.badge { color: var(--text-muted); font-size: 0.6875rem; }
+.btn:disabled, .input:disabled { cursor: not-allowed; opacity: 0.45; }

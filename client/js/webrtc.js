@@ -8,36 +8,17 @@
  *
  * Events: 'peer-connected' {peerId, username, safety}, 'peer-disconnected',
  * 'peer-rejected', 'peer-rekeyed', 'peer-status', 'typing', 'chat-message',
- * 'file-incoming', 'file-progress', 'file-complete'.
+ * 'file-message' and 'bytes' (both consumed by transfer.js).
  */
 
-// Wire message = chunk + 30 bytes (epoch, IV, kind, GCM tag), kept within the
-// 64KB message size every current browser accepts.
-const CHUNK_SIZE = 64 * 1024 - 30;
-const READ_BATCH = 16; // chunks read from disk and encrypted together (~1MB)
+const MAX_MESSAGE = 256 * 1024; // upper bound, if both browsers allow it
+const FRAME_OVERHEAD = 30; // epoch, IV, kind, GCM tag
 const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024; // pause sending above 4MB queued
-const PROGRESS_THROTTLE_MS = 150;
 
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
-
-/** Strip directory parts and control chars from a peer-supplied file name. */
-function sanitizeFileName(name) {
-  const base = String(name || '').split(/[\\/]/).pop().replace(/[\x00-\x1f]/g, '').trim();
-  return base && base !== '.' && base !== '..' ? base.slice(0, 255) : 'file';
-}
-
-/** Normalize a peer-supplied relative path: no '..', no absolute paths. */
-function sanitizeRelativePath(path) {
-  if (typeof path !== 'string' || !path) return null;
-  const parts = path
-    .split(/[\\/]+/)
-    .map((p) => p.replace(/[\x00-\x1f]/g, '').trim())
-    .filter((p) => p && p !== '.' && p !== '..' && !/^[a-zA-Z]:$/.test(p));
-  return parts.length ? parts.join('/') : null;
-}
 
 class WebRTCManager extends EventTarget {
   /** `credentials` = { authKey, identity } and never leaves the browser. */
@@ -50,7 +31,6 @@ class WebRTCManager extends EventTarget {
 
     /** @type {Map<string, PeerRecord>} */
     this.peers = new Map();
-    this._transferCounter = 0;
   }
 
   // ---------------------------------------------------------------------
@@ -74,10 +54,6 @@ class WebRTCManager extends EventTarget {
       rekey: null,
       outbox: Promise.resolve(),
       pendingCandidates: [],
-      sendQueue: [],
-      sending: false,
-      activeIncomingTransfer: null,
-      incomingTransfers: new Map(),
     };
     this.peers.set(peerId, peer);
 
@@ -120,7 +96,8 @@ class WebRTCManager extends EventTarget {
     if (data.type === 'offer') {
       // Both sides offered (possible after a signaling reconnect): start over
       // as the answering side.
-      if (peer && !peer.connected && peer.pc.signalingState !== 'stable') {
+      // We never renegotiate, so a second offer always means "start over".
+      if (peer && (peer.pc.remoteDescription || peer.pc.signalingState !== 'stable')) {
         peer.pc.onconnectionstatechange = null;
         peer.pc.close();
         this.peers.delete(fromUserId);
@@ -247,96 +224,54 @@ class WebRTCManager extends EventTarget {
   }
 
   // ---------------------------------------------------------------------
-  // File transfer
+  // Link used by the transfer engine
   // ---------------------------------------------------------------------
 
-  /** Send a File (or a File carrying a folderPath) to every connected peer. */
-  sendFileToAll(file, folderPath = null) {
-    const transferId = `t${Date.now()}-${this._transferCounter++}`;
-    for (const [peerId, peer] of this.peers.entries()) {
-      if (!peer.connected) continue;
-      peer.sendQueue.push({ transferId, file, folderPath });
-      this._pumpSendQueue(peerId);
-    }
-    return transferId;
+  send(peerId, message) {
+    const peer = this.peers.get(peerId);
+    return peer && peer.connected ? this._send(peer, message) : Promise.resolve();
   }
 
-  async _pumpSendQueue(peerId) {
+  async sendBytes(peerId, bytes) {
     const peer = this.peers.get(peerId);
-    if (!peer || peer.sending) return;
-    const job = peer.sendQueue.shift();
-    if (!job) return;
-
-    peer.sending = true;
-    try {
-      await this._sendFile(peerId, job.transferId, job.file, job.folderPath);
-    } catch (err) {
-      console.error('DropLink: file send failed', err);
-    } finally {
-      peer.sending = false;
-      if (peer.sendQueue.length) this._pumpSendQueue(peerId);
-    }
+    if (!peer || !peer.connected) return;
+    if (peer.dc.bufferedAmount > MAX_BUFFERED_AMOUNT) await this._waitForBufferedAmountLow(peer.dc);
+    await this._send(peer, bytes);
   }
 
-  async _sendFile(peerId, transferId, file, folderPath) {
+  maxPayload(peerId) {
     const peer = this.peers.get(peerId);
-    if (!peer || !peer.dc || peer.dc.readyState !== 'open') return;
-    const dc = peer.dc;
+    const limit = peer?.pc.sctp?.maxMessageSize || 64 * 1024;
+    return Math.min(MAX_MESSAGE, limit) - FRAME_OVERHEAD;
+  }
 
-    await this._send(peer, {
-      type: 'file-meta',
-      transferId,
-      name: file.name,
-      size: file.size,
-      fileType: file.type || 'application/octet-stream',
-      folderPath,
+  buffered(peerId) {
+    return this.peers.get(peerId)?.dc?.bufferedAmount || 0;
+  }
+
+  /** 'relay', 'local' or 'direct', from the ICE candidate pair in use. */
+  async route(peerId) {
+    const peer = this.peers.get(peerId);
+    if (!peer || !peer.connected) return null;
+    const stats = await peer.pc.getStats();
+    let pairId = null;
+    stats.forEach((s) => {
+      if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId;
     });
-
-    let offset = 0;
-    let lastEmit = 0;
-    const startTime = performance.now();
-
-    while (offset < file.size) {
-      // One disk read per batch, then encrypt the batch in parallel.
-      const block = await file.slice(offset, offset + CHUNK_SIZE * READ_BATCH).arrayBuffer();
-      const pending = [];
-      for (let i = 0; i < block.byteLength; i += CHUNK_SIZE) {
-        const view = new Uint8Array(block, i, Math.min(CHUNK_SIZE, block.byteLength - i));
-        pending.push(window.DropLinkSecure.seal(peer.keys.get(peer.sendEpoch), peer.sendEpoch, view));
-      }
-
-      for (const encrypted of await Promise.all(pending)) {
-        if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-          await this._waitForBufferedAmountLow(dc);
-        }
-        if (dc.readyState !== 'open') return; // peer vanished mid-transfer
-        dc.send(encrypted);
-      }
-
-      offset += block.byteLength;
-
-      const now = performance.now();
-      if (now - lastEmit > PROGRESS_THROTTLE_MS || offset === file.size) {
-        lastEmit = now;
-        const elapsedSec = (now - startTime) / 1000;
-        this._emit('file-progress', {
-          transferId,
-          peerId,
-          direction: 'send',
-          bytesTransferred: offset,
-          totalBytes: file.size,
-          speedBps: elapsedSec > 0 ? offset / elapsedSec : 0,
-        });
-      }
-    }
-
-    await this._send(peer, { type: 'file-complete', transferId });
+    stats.forEach((s) => {
+      if (!pairId && s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pairId = s.id;
+    });
+    const pair = pairId && stats.get(pairId);
+    if (!pair) return null;
+    const types = [pair.localCandidateId, pair.remoteCandidateId].map((id) => stats.get(id)?.candidateType);
+    if (types.includes('relay')) return 'relay';
+    return types.every((t) => t === 'host') ? 'local' : 'direct';
   }
 
   _waitForBufferedAmountLow(dc) {
     return new Promise((resolve) => {
       dc.bufferedAmountLowThreshold = 1 * 1024 * 1024;
-      // Also resolve on close, or a vanished peer would stall the send queue.
+      // Also resolve on close, or a vanished peer would stall the sender.
       const done = () => {
         dc.removeEventListener('bufferedamountlow', done);
         dc.removeEventListener('close', done);
@@ -383,7 +318,7 @@ class WebRTCManager extends EventTarget {
         .then(async () => {
           if (typeof data === 'string') return this._handleHello(peerId, peer, JSON.parse(data));
           const frame = await (early || Secure.open(peer.keys, data));
-          if (frame.bytes) return this._handleChunk(peerId, peer, frame.bytes);
+          if (frame.bytes) return this._emit('bytes', { peerId, bytes: frame.bytes });
           return this._handleControlMessage(peerId, peer, frame.json);
         })
         .catch((err) => console.warn('DropLink: dropped a bad frame', err));
@@ -417,27 +352,6 @@ class WebRTCManager extends EventTarget {
     return Secure.deriveSessionKey(ephemeral.privateKey, peerPublicRaw, `${ids}|${pair}|${epoch}`);
   }
 
-  _handleChunk(peerId, peer, chunk) {
-    const transfer = peer.incomingTransfers.get(peer.activeIncomingTransfer);
-    if (!transfer) return;
-    transfer.chunks.push(chunk);
-    transfer.bytesReceived += chunk.byteLength;
-
-    const now = performance.now();
-    if (now - transfer.lastEmit > PROGRESS_THROTTLE_MS || transfer.bytesReceived >= transfer.size) {
-      transfer.lastEmit = now;
-      const elapsedSec = (now - transfer.startTime) / 1000;
-      this._emit('file-progress', {
-        transferId: peer.activeIncomingTransfer,
-        peerId,
-        direction: 'receive',
-        bytesTransferred: transfer.bytesReceived,
-        totalBytes: transfer.size,
-        speedBps: elapsedSec > 0 ? transfer.bytesReceived / elapsedSec : 0,
-      });
-    }
-  }
-
   async _handleControlMessage(peerId, peer, msg) {
     switch (msg.type) {
       case 'profile': {
@@ -454,47 +368,6 @@ class WebRTCManager extends EventTarget {
       case 'rekey-please':
         if (this.localUserId < peerId) await this._startRekey(peer);
         break;
-      case 'file-meta': {
-        msg.name = sanitizeFileName(msg.name);
-        msg.folderPath = sanitizeRelativePath(msg.folderPath);
-        msg.size = Number.isFinite(msg.size) && msg.size >= 0 ? msg.size : 0;
-        peer.activeIncomingTransfer = msg.transferId;
-        peer.incomingTransfers.set(msg.transferId, {
-          name: msg.name,
-          size: msg.size,
-          fileType: msg.fileType,
-          folderPath: msg.folderPath || null,
-          chunks: [],
-          bytesReceived: 0,
-          startTime: performance.now(),
-          lastEmit: 0,
-        });
-        this._emit('file-incoming', {
-          transferId: msg.transferId,
-          peerId,
-          name: msg.name,
-          size: msg.size,
-          fileType: msg.fileType,
-          folderPath: msg.folderPath || null,
-        });
-        break;
-      }
-      case 'file-complete': {
-        const transfer = peer.incomingTransfers.get(msg.transferId);
-        if (!transfer) break;
-        const blob = new Blob(transfer.chunks, { type: transfer.fileType });
-        this._emit('file-complete', {
-          transferId: msg.transferId,
-          peerId,
-          name: transfer.name,
-          blob,
-          folderPath: transfer.folderPath,
-          size: transfer.size,
-        });
-        peer.incomingTransfers.delete(msg.transferId);
-        if (peer.activeIncomingTransfer === msg.transferId) peer.activeIncomingTransfer = null;
-        break;
-      }
       case 'typing':
         this._emit('typing', { peerId, username: peer.username });
         break;
@@ -507,6 +380,7 @@ class WebRTCManager extends EventTarget {
         });
         break;
       default:
+        if (typeof msg.type === 'string' && msg.type.startsWith('file-')) this._emit('file-message', { peerId, msg });
         break;
     }
   }

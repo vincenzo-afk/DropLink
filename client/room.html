@@ -47,13 +47,15 @@
         </div>
       </div>
 
+      <div id="roomExpiry" class="status-line" hidden></div>
+
       <div class="sidebar__section">
         <h2 class="panel__title">In this room <span id="userCount" class="count">0</span></h2>
         <ul id="requestList" class="user-list" aria-live="assertive"></ul>
         <ul id="userList" class="user-list"></ul>
       </div>
 
-      <div id="ownerPanel" class="sidebar__section" hidden>
+      <div id="invitePanel" class="sidebar__section" hidden>
         <h2 class="panel__title">Invite</h2>
         <label class="field">Link expires after
           <select id="inviteTtl" class="input">
@@ -63,6 +65,7 @@
           </select>
         </label>
         <label class="check"><input id="inviteOnce" type="checkbox" /> One-time link</label>
+        <label class="check"><input id="inviteGuest" type="checkbox" /> Temporary guest</label>
         <div class="button-pair">
           <button id="copyLinkBtn" class="btn btn--primary btn--small" type="button">Copy link</button>
           <button id="newInviteBtn" class="btn btn--secondary btn--small" type="button">New link</button>
@@ -72,14 +75,34 @@
           <button id="qrDownloadBtn" class="btn btn--ghost btn--small" type="button">Download QR</button>
         </div>
 
-        <h2 class="panel__title">Security</h2>
+      </div>
+
+      <div id="ownerPanel" class="sidebar__section" hidden>
+        <h2 class="panel__title">Room controls</h2>
         <label class="check"><input id="lockToggle" type="checkbox" /> Lock room</label>
         <label class="check"><input id="approvalToggle" type="checkbox" /> Approve new devices</label>
+        <label class="check"><input id="chatToggle" type="checkbox" checked /> Allow chat</label>
+        <label class="field">Maximum people
+          <select id="maxSelect" class="input">
+            <option value="2">2</option><option value="4">4</option><option value="8" selected>8</option><option value="16">16</option>
+          </select>
+        </label>
+        <label class="field">Room closes
+          <select id="lifetimeSelect" class="input">
+            <option value="0" selected>when everyone leaves</option>
+            <option value="1800">in 30 minutes</option>
+            <option value="3600">in 1 hour</option>
+            <option value="14400">in 4 hours</option>
+            <option value="86400">in 24 hours</option>
+          </select>
+        </label>
         <div class="button-pair">
           <button id="rotateBtn" class="btn btn--secondary btn--small" type="button">Rotate keys</button>
           <button id="destroyBtn" class="btn btn--danger btn--small" type="button">Destroy room</button>
         </div>
       </div>
+
+      <a class="link-btn" href="index.html" target="_blank" rel="noopener">Open another room in a new tab</a>
 
       <div class="sidebar__section">
         <h2 class="panel__title">Privacy</h2>
@@ -103,15 +126,42 @@
         <input type="file" id="folderInput" webkitdirectory directory multiple hidden />
       </div>
 
+      <div id="recipients" class="recipients" hidden></div>
+
       <div class="panel card">
-        <h2 class="panel__title">Transfers</h2>
-        <div id="transferList" class="transfer-list"></div>
+        <div class="panel__header">
+          <h2 class="panel__title">Incoming</h2>
+          <div class="panel__tools">
+            <label class="check"><input id="autoAccept" type="checkbox" /> Auto-accept</label>
+            <label class="check"><input id="pauseIncoming" type="checkbox" /> Pause incoming</label>
+            <button id="acceptAllBtn" class="btn btn--ghost btn--small" type="button">Accept all</button>
+          </div>
+        </div>
+        <div id="incomingList" class="transfer-list"></div>
+      </div>
+
+      <div class="panel card">
+        <div class="panel__header">
+          <h2 class="panel__title">Outgoing</h2>
+          <button id="pauseOutgoingBtn" class="btn btn--ghost btn--small" type="button">Pause all</button>
+        </div>
+        <div id="outgoingList" class="transfer-list"></div>
       </div>
 
       <div class="panel card">
         <div class="panel__header">
           <h2 class="panel__title">Received</h2>
-          <button id="downloadAllBtn" class="btn btn--ghost btn--small" type="button" hidden>Download all</button>
+          <div class="panel__tools">
+            <label class="check">Keep
+              <select id="keepSelect" class="input input--inline">
+                <option value="0">until I leave</option>
+                <option value="300">5 minutes</option>
+                <option value="1800">30 minutes</option>
+                <option value="3600">1 hour</option>
+              </select>
+            </label>
+            <button id="downloadAllBtn" class="btn btn--ghost btn--small" type="button" hidden>Download all</button>
+          </div>
         </div>
         <div id="receivedList" class="received-list" aria-live="polite"></div>
       </div>
@@ -128,6 +178,16 @@
     </section>
   </main>
 
+  <div id="previewModal" class="modal-overlay">
+    <div class="modal modal--wide card" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+      <div class="modal__header">
+        <h3 id="previewTitle">Preview</h3>
+        <button id="previewClose" class="btn btn--ghost btn--small" type="button">Close</button>
+      </div>
+      <div id="previewBody" class="preview-body"></div>
+    </div>
+  </div>
+
   <div id="gate" class="modal-overlay">
     <form id="gateForm" class="modal card" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
       <h3 id="gateTitle">Room password</h3>
@@ -142,7 +202,10 @@
   <script defer src="vendor/qrcode.min.js"></script>
   <script defer src="js/secure.js"></script>
   <script defer src="js/privacy.js"></script>
+  <script defer src="js/sha256.js"></script>
+  <script defer src="js/transfer.js"></script>
   <script defer src="js/webrtc.js"></script>
+  <script defer src="js/files-ui.js"></script>
   <script defer src="js/chat.js"></script>
   <script defer src="js/room.js"></script>
 </body>
