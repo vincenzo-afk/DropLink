@@ -10,9 +10,9 @@
 
 - 🔒 **Zero Storage** — Nothing is written to disk or a database, ever.
 - 🤝 **True Peer-to-Peer** — Transfers use WebRTC DataChannels, bypassing upload/download servers.
-- 🔐 **End-to-End Encrypted** — Every chunk and message is encrypted client-side with AES-256-GCM before leaving the browser.
+- 🔐 **End-to-End Encrypted** — Every frame is encrypted with AES-256-GCM using keys only the two browsers hold.
 - ⏳ **Ephemeral Rooms** — Rooms exist only in memory and expire automatically after inactivity.
-- 🚫 **No Accounts, No Tracking** — Join with a simple room code or QR scan; no personal data required.
+- 🚫 **No Accounts, No Tracking** — Join with an invitation link or QR scan; no personal data required.
 - 📁 **Folder Sharing** — Supports directory sharing with automatic client-side ZIP reconstruction.
 - 📋 **Paste to Send** — Paste a screenshot or copied file to share it instantly.
 - 🖼️ **Previews & Download All** — Image thumbnails, one-click ZIP of everything received, typing indicator.
@@ -39,7 +39,7 @@ graph LR
 ```
 
 - **Signaling Server** (`server/`): A lightweight Express + WebSocket (`ws`) service that manages room codes and relays WebRTC handshake signals (SDP/ICE).
-- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (64KB) and encrypted using the Web Crypto API.
+- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (64KB) and encrypted with per-pair session keys.
 
 ---
 
@@ -49,7 +49,7 @@ graph LR
 - **Backend**: Node.js, Express.js
 - **Signaling**: WebSocket (`ws`)
 - **Transport**: WebRTC `RTCDataChannel`
-- **Security**: Web Crypto API (AES-256-GCM, PBKDF2)
+- **Security**: Web Crypto API (ECDH, ECDSA, HKDF, HMAC, PBKDF2, AES-256-GCM)
 - **Hosting**: Vercel (static client + one Node function), optional Redis
 - **Utilities**: [qrcodejs](https://github.com/davidshimjs/qrcodejs), [JSZip](https://stuk.github.io/jszip/)
 
@@ -108,18 +108,39 @@ npm run test:e2e  # real two/three-browser WebRTC tests (needs local Chrome or E
 
 Import the repository in Vercel (or run `vercel --prod`). [vercel.json](vercel.json) serves `client/` as static files and runs signaling as a Node function.
 
-**Connect a Redis store for production** (Vercel Marketplace → Upstash for Redis, free plan). Vercel can run several instances that do not share memory, so without Redis two people may occasionally fail to find the same room. DropLink uses Redis automatically when `REDIS_URL` or `KV_URL` is set. It holds only room codes, display names and handshake messages, which expire on their own; `/health` reports `sharedStore: true` when active.
+**Connect a Redis store for production** (Vercel Marketplace → Upstash for Redis, free plan). Vercel can run several instances that do not share memory, so without Redis two people may occasionally fail to find the same room. DropLink uses Redis automatically when `REDIS_URL` or `KV_URL` is set. It holds only room codes, random ids, ticket hashes and handshake messages, which expire on their own; `/health` reports `sharedStore: true` when active.
 
 ---
 
 ## 🔒 Security Model
 
-0. **Rate Limits**: Wrong room codes and link-preview requests are limited per client.
-1. **Key Derivation**: A shared AES-256-GCM key is derived via PBKDF2 from the unique room code.
-2. **Data Privacy**: The signaling server only tracks active WebSocket connections in an in-memory `Map`. It never receives file chunks or chat content.
-3. **Room Expiry**: Empty rooms are purged from memory after 2 minutes (a grace period for page refreshes). Rooms that still have connected members are never purged; dead connections are dropped by a 30-second heartbeat.
-4. **Hardening**: Signaling frames are capped at 64 KB, malformed messages are rejected without affecting other users, and the link-preview endpoint refuses loopback, private-network and cloud-metadata addresses (SSRF protection).
-5. **Trust note**: The room key is derived from the room code, so anyone who knows the code, including the signaling server that issued it, could derive the key. Share codes only with people you intend to invite.
+The signaling server is treated as untrusted. It sees room codes, random device ids, invite tickets and WebRTC handshake data. It never receives encryption secrets, passwords, display names, file names or content.
+
+| Protection | How it works |
+|---|---|
+| Invitations | A 128-bit secret lives after `#` in the link and is never sent to the server. A separate 128-bit ticket admits you; the server stores only its hash. |
+| Expiry and one-time links | The owner picks 10 minutes, 1 hour or 24 hours, and may make a link single-use. |
+| Room password | Stretched with PBKDF2 and mixed into the handshake. A wrong password means nothing is shared. |
+| Forward secrecy | Each pair of browsers runs an ephemeral ECDH exchange; private keys are not exportable or kept. |
+| Key rotation | On demand, and whenever someone leaves. |
+| Peer verification | Compare the 20-digit safety number shown for each person. |
+| Device approval and lock | The owner can admit devices one by one, or stop all new joins. |
+| Room destruction | Tickets and sessions are deleted at once and every browser is wiped. |
+| Privacy options | Hide file names and strip photo metadata (sends files without folder structure); clear copied links after 60 seconds. |
+| Browser hardening | Strict Content Security Policy, HSTS and isolation headers; no third-party requests for scripts or fonts; no link previews. |
+
+### Limits to know about
+- **Trust in the website itself.** The server delivers the JavaScript, so a compromised host could ship altered code. Browser-based encryption cannot remove that.
+- **IP addresses.** Peer-to-peer connections reveal your IP address to the others in the room, and the STUN servers (Google) see it too.
+- **Passwords** are checked between browsers, not by the server. Someone holding the link could try to guess a weak password.
+- **No relay (TURN)**, so some restrictive networks cannot connect.
+- This has not had an independent security review.
+
+### Security audit mode
+```bash
+npm run audit:security                          # local server
+npm run audit:security -- https://your-site     # a deployment
+```
 
 ---
 
@@ -134,7 +155,9 @@ DropLink/
 │   ├── index.html     # Landing page
 │   └── room.html      # Room interface
 ├── server/
-│   ├── roomManager.js # In-memory room management
+│   ├── rooms.js       # Room rules: invites, approval, lock
+│   ├── storage.js     # Memory or Redis backend
+│   ├── headers.js     # Security headers
 │   ├── signaling.js   # WebSocket signaling logic
 │   └── server.js      # Express server entry point
 ├── package.json       # Project metadata & dependencies
