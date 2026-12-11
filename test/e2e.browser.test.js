@@ -25,7 +25,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'droplink-e2e-'));
 const pages = [];
 
 async function newPage(name) {
-  const context = await browser.newContext({ acceptDownloads: true, permissions: ['clipboard-read', 'clipboard-write'] });
+  const context = await browser.newContext({ acceptDownloads: true, permissions: ['clipboard-read', 'clipboard-write', 'microphone'] });
   const page = await context.newPage();
   if (process.env.BASE_URL) {
     // Requests to a remote host occasionally stall for 10-25 seconds; give them room.
@@ -66,7 +66,7 @@ before(async () => {
     await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
     base = `http://localhost:${server.address().port}`;
   }
-  browser = await chromium.launch({ executablePath, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  browser = await chromium.launch({ executablePath, args: ['--disable-features=WebRtcHideLocalIpsWithMdns', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--auto-accept-this-tab-capture', '--auto-select-desktop-capture-source=Entire screen'] });
   alice = await newPage('Alice');
   bob = await newPage('Bob');
 });
@@ -476,6 +476,254 @@ test('guest links, participant limit, room lifetime and a second room', async ()
   assert.notStrictEqual(await second.textContent('#roomCodeValue'), await a.textContent('#roomCodeValue'));
   assert.strictEqual(await a.textContent('#userCount'), '2');
   await closeAll([a, g, late]);
+});
+
+// ---- Chat ---------------------------------------------------------------------
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGP8z8DwnwEJMDGgAWwCAGv6AgPVrc4eAAAAAElFTkSuQmCC', 'base64');
+const bubble = (page, text, side = 'remote') => page.locator(`.chat-bubble--${side}`, { hasText: text }).last();
+async function act(page, target, action) {
+  await target.hover();
+  await target.locator(`.chat-action--${action}`).click();
+}
+async function say(page, text) {
+  await page.fill('#chatInput', text);
+  await page.press('#chatInput', 'Enter');
+}
+
+test('chat: markdown, replies, reactions, editing, deleting, search and disappearing messages', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  await say(a, '**bold** and `code` and _soft_');
+  const first = bubble(b, 'bold');
+  await first.locator('strong', { hasText: 'bold' }).waitFor();
+  await first.locator('code', { hasText: 'code' }).waitFor();
+  await first.locator('em', { hasText: 'soft' }).waitFor();
+
+  await act(b, first, 'reply');
+  await b.locator('#replyBar', { hasText: 'Replying to Ann' }).waitFor();
+  await say(b, 'my answer');
+  await bubble(a, 'my answer').locator('.chat-bubble__reply', { hasText: 'bold' }).waitFor();
+
+  const answer = bubble(a, 'my answer');
+  await act(a, answer, 'react');
+  await answer.locator('.chat-react-option', { hasText: '👍' }).click();
+  await bubble(b, 'my answer', 'local').locator('.chat-reaction', { hasText: '👍 1' }).waitFor();
+
+  await act(a, bubble(a, 'bold', 'local'), 'edit');
+  await a.fill('#chatInput', 'corrected text');
+  await a.press('#chatInput', 'Enter');
+  await bubble(b, 'corrected text').locator('.chat-bubble__edited').waitFor();
+
+  await act(a, bubble(a, 'corrected', 'local'), 'delete');
+  await b.locator('.chat-bubble--remote.is-deleted', { hasText: 'Message deleted' }).waitFor();
+
+  await b.fill('#chatSearch', 'answer');
+  await b.locator('#chatSearchCount', { hasText: '1 match' }).waitFor();
+  assert.strictEqual(await b.locator('.chat-bubble:not([hidden])').count(), 1);
+  await b.fill('#chatSearch', '');
+
+  await a.evaluate(() => (document.querySelector('#chatTtl option[value="60"]').value = '2'));
+  await a.selectOption('#chatTtl', '2');
+  await say(a, 'self destruct');
+  await bubble(b, 'self destruct').waitFor();
+  await bubble(b, 'self destruct').waitFor({ state: 'detached', timeout: 8000 });
+  await closeAll([a, b]);
+});
+
+test('chat attachments: images, files and voice messages', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  await a.setInputFiles('#chatFileInput', file('dot.png', PNG, 'image/png'));
+  const image = bubble(b, 'Ann').locator('img.chat-attachment__image');
+  await image.waitFor();
+  await b.waitForFunction(() => document.querySelector('.chat-bubble--remote img.chat-attachment__image')?.naturalWidth === 2);
+
+  const big = Buffer.alloc(300 * 1024, 7);
+  await a.setInputFiles('#chatFileInput', file('notes.bin', big));
+  const note = b.locator('.chat-bubble--remote .chat-attachment--file', { hasText: 'notes.bin' });
+  await note.locator('.chat-attachment__save').waitFor();
+  const got = await download(b, note.locator('.chat-attachment__save'));
+  assert.ok(got.buf.equals(big), 'attachment is byte-identical');
+
+  await a.click('#voiceBtn');
+  await a.locator('#voiceBtn', { hasText: 'Stop' }).waitFor();
+  await a.waitForTimeout(1200);
+  await a.click('#voiceBtn');
+  await b.locator('.chat-bubble--remote .chat-attachment--voice audio').waitFor();
+  await b.waitForFunction(() => document.querySelector('.chat-attachment--voice audio')?.readyState >= 1);
+  const voice = await download(b, b.locator('.chat-bubble--remote .chat-attachment--voice .chat-attachment__save'));
+  assert.match(voice.name, /^voice-\d+\.(webm|ogg|m4a)$/);
+  assert.ok(voice.buf.length > 1000, `voice message has audio (${voice.buf.length} bytes)`);
+  await closeAll([a, b]);
+});
+
+// ---- Calls ------------------------------------------------------------------------
+test('audio call, mute and screen sharing', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  await a.click('#callBtn');
+  await b.locator('#callBtn', { hasText: 'Join call (1)' }).waitFor();
+  await b.click('#callBtn');
+  const liveAudio = () => {
+    const audio = document.querySelector('#callAudio audio');
+    return audio?.srcObject?.getAudioTracks()[0]?.readyState === 'live';
+  };
+  for (const page of [a, b]) {
+    await page.locator('#callBtn', { hasText: 'Leave call' }).waitFor();
+    await page.waitForFunction(liveAudio, null, { timeout: 20000 });
+    await page.locator('.user-item .badge', { hasText: 'in call' }).first().waitFor();
+  }
+  await a.click('#muteBtn');
+  await a.locator('#muteBtn', { hasText: 'Unmute' }).waitFor();
+
+  const shared = await a.evaluate(() => Boolean(navigator.mediaDevices.getDisplayMedia));
+  if (shared) {
+    await a.click('#shareBtn');
+    await a.locator('#shareBtn', { hasText: 'Stop sharing' }).waitFor();
+    await b.locator('#stage .stage-tile', { hasText: "Ann's screen" }).waitFor({ timeout: 20000 });
+    await b.waitForFunction(() => document.querySelector('#stage video')?.videoWidth > 0, null, { timeout: 20000 });
+    await a.click('#shareBtn');
+    await b.locator('#stage').waitFor({ state: 'hidden' });
+  }
+  await a.click('#callBtn');
+  await b.locator('#callStatus', { hasText: 'In call with 0' }).waitFor();
+  await closeAll([a, b]);
+});
+
+// ---- Network, privacy, settings ------------------------------------------------------
+test('diagnostics, privacy dashboard, settings, languages and shortcuts', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  await a.keyboard.press('Alt+N');
+  await a.locator('#diagModal.is-open .diag-card', { hasText: 'Ben' }).locator('dd', { hasText: /ms$/ }).waitFor({ timeout: 15000 });
+  await a.click('#diagTestBtn');
+  await a.locator('#diagTest', { hasText: 'Local addresses: yes' }).waitFor({ timeout: 15000 });
+  await a.keyboard.press('Escape');
+  await a.locator('#diagModal').waitFor({ state: 'hidden' });
+
+  const why = await a.evaluate(() => window.DropLinkWebRTC.explainFailure({ local: new Set(['host']), remote: new Set(['host']) }));
+  assert.match(why, /STUN/);
+
+  await a.keyboard.press('Alt+P');
+  const privacy = a.locator('#privacyBody');
+  await privacy.locator('text=No third-party scripts, fonts, images or trackers were requested.').waitFor();
+  await privacy.locator('text=droplink:settings').or(privacy.locator('text=droplink:username')).first().waitFor();
+  await a.keyboard.press('Escape');
+
+  await a.keyboard.press('Alt+G');
+  assert.ok(await a.evaluate(() => Boolean(document.activeElement.closest('#settingsModal'))), 'focus moves into the dialog');
+  await a.selectOption('#settingsModal [data-setting="accent"]', 'teal');
+  await a.waitForSelector('html[data-accent="teal"]');
+  await a.keyboard.press('Escape');
+
+  await a.keyboard.press('Shift+Slash');
+  await a.locator('#shortcutsModal.is-open kbd', { hasText: 'Alt+C' }).waitFor();
+  await a.keyboard.press('Escape');
+  await a.locator('body').press('/');
+  assert.strictEqual(await a.evaluate(() => document.activeElement.id), 'chatInput');
+
+  await b.evaluate(() => window.DropLinkSettings.set('lang', 'es')); // reloads and rejoins
+  await b.locator('#leaveRoomBtn', { hasText: 'Salir de la sala' }).waitFor();
+  await b.locator('#callBtn', { hasText: 'Iniciar llamada' }).waitFor();
+  await connectedPeers(b, 1);
+  await say(a, 'Send');
+  await bubble(b, 'Send').locator('.chat-bubble__body', { hasText: /^Send$/ }).waitFor(); // messages are never translated
+  await b.evaluate(() => window.DropLinkSettings.set('lang', 'en'));
+  await b.locator('#leaveRoomBtn', { hasText: 'Leave room' }).waitFor();
+  await closeAll([a, b]);
+});
+
+test('strict privacy mode uses no outside servers and still connects locally', async () => {
+  const a = await newPage('Ann');
+  await a.addInitScript(() => localStorage.setItem('droplink:settings', JSON.stringify({ strict: true })));
+  const url = await createRoom(a);
+  const b = await newPage('Ben');
+  await b.addInitScript(() => localStorage.setItem('droplink:settings', JSON.stringify({ strict: true })));
+  await b.goto(url);
+  await connectedPeers(b, 1);
+  assert.deepStrictEqual(await b.evaluate(() => window.DropLinkWebRTC.WebRTCManager.iceServers), []);
+  const config = await (await fetch(`${base}/config`)).json();
+  assert.ok(Array.isArray(config.iceServers));
+  await closeAll([a, b]);
+});
+
+// ---- Files: review, warnings, history, offline queue -------------------------------------
+test('dropped files are reviewed with warnings, renamed, sent and logged', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  const exif = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 40]), Buffer.from('Exif\0\0MM\0*'), Buffer.from([0x88, 0x25, 0, 4]), Buffer.alloc(40)]);
+  await a.evaluate(({ exif }) => {
+    const data = new DataTransfer();
+    data.items.add(new File(['MZ'], 'setup.exe'));
+    data.items.add(new File([new Uint8Array(exif)], 'holiday.jpg', { type: 'image/jpeg' }));
+    document.dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+  }, { exif: Array.from(exif) });
+  const tray = a.locator('#stagingTray');
+  await tray.locator('.staging-row', { hasText: 'can run code' }).waitFor();
+  await tray.locator('.staging-row', { hasText: 'GPS location' }).waitFor();
+  await tray.locator('input[aria-label="Name to send setup.exe as"]').fill('installer.exe');
+  await a.click('#stagingSend');
+  await tray.waitFor({ state: 'hidden' });
+  await received(b, 'installer.exe').waitFor();
+  await received(b, 'holiday.jpg').waitFor();
+  await a.locator('#historyList .history-row', { hasText: 'installer.exe' }).waitFor({ state: 'attached' });
+  await b.locator('#historyList .history-row', { hasText: 'holiday.jpg' }).waitFor({ state: 'attached' });
+
+  // Two downloads of the same name in one session do not overwrite each other.
+  const one = await download(b, received(b, 'installer.exe').locator('.download-btn'));
+  const two = await download(b, received(b, 'installer.exe').locator('.download-btn'));
+  assert.deepStrictEqual([one.name, two.name], ['installer.exe', 'installer (1).exe']);
+
+  // Several files pasted at once (copied from a file manager) all arrive.
+  await a.evaluate(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(['1'], 'first.txt', { type: 'text/plain' }));
+    data.items.add(new File(['2'], 'second.txt', { type: 'text/plain' }));
+    document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await received(b, 'first.txt').waitFor();
+  await received(b, 'second.txt').waitFor();
+  await closeAll([a, b]);
+});
+
+test('files for someone who leaves are queued and resent when they return', async () => {
+  const { url, people: [a, b] } = await room(['Ann', 'Ben']);
+  await a.evaluate(() => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(40 * 1024 * 1024)], 'later.bin'));
+    const input = document.getElementById('fileInput');
+    input.files = data.files;
+    input.dispatchEvent(new Event('change'));
+  });
+  await row(b, 'incomingList', 'later.bin').locator('button', { hasText: 'Pause' }).click();
+  await b.click('#leaveRoomBtn');
+  await b.waitForURL(/index\.html/); // leaving finishes its cleanup, then goes home
+  await a.locator('#offlineList', { hasText: 'Queued for Ben' }).waitFor();
+  await b.goto(url);
+  await connectedPeers(a, 1);
+  await a.locator('#offlineList .resend-btn', { hasText: 'Resend to Ben' }).click();
+  await received(b, 'later.bin').waitFor({ timeout: 90000 });
+  await a.locator('#offlineList .transfer-row').waitFor({ state: 'detached' });
+  await closeAll([a, b]);
+});
+
+// ---- App shell ----------------------------------------------------------------------------------
+test('installable app, mobile layout and skip links', async () => {
+  const page = await newPage('Ann');
+  await page.goto(`${base}/`);
+  const manifest = await page.evaluate(() => fetch('manifest.webmanifest').then((r) => r.json()));
+  assert.strictEqual(manifest.display, 'standalone');
+  assert.ok(manifest.icons.some((i) => i.sizes === '512x512'));
+  await page.waitForFunction(() => navigator.serviceWorker.ready.then((r) => Boolean(r.active)), null, { timeout: 15000 });
+
+  const url = await createRoom(page);
+  const phone = await newPage('Ben');
+  await phone.setViewportSize({ width: 390, height: 800 });
+  await phone.goto(url);
+  await phone.locator('.mobile-tabs').waitFor();
+  assert.strictEqual(await phone.locator('.chat-panel').isVisible(), false);
+  await phone.click('[data-tab-button="chat"]');
+  await phone.locator('.chat-panel').waitFor();
+  assert.strictEqual(await phone.locator('.main-column').isVisible(), false);
+
+  await page.keyboard.press('Tab');
+  assert.strictEqual(await page.evaluate(() => document.activeElement.textContent), 'Skip to chat');
+  await closeAll([page, phone]);
 });
 
 test('no page errors or CSP violations anywhere', () => {
