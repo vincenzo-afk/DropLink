@@ -333,6 +333,7 @@
       }
       scheduleExpiry(item);
       $('downloadAllBtn').hidden = received.size < 2;
+      if (received.size >= 2) loadJsZip().catch(() => {});
       toast(`Received "${item.name}"`, 'success');
     }
 
@@ -343,6 +344,7 @@
       const key = `${peerId}::${top}`;
       let bucket = folders.get(key);
       if (!bucket) {
+        loadJsZip().catch(() => {}); // fetch the zip library early so the button responds at once
         const element = node('div', 'received-item received-item--folder');
         const head = node('div', 'folder-head');
         const count = node('span', 'received-item__size folder-count');
