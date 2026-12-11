@@ -176,9 +176,9 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 | `STUN_URLS` | Comma-separated STUN servers (default: Google). `none` turns STUN off |
 | `TURN_URLS` | Comma-separated TURN servers, e.g. `turn:turn.example.com:3478,turns:turn.example.com:443?transport=tcp` |
 | `TURN_USERNAME`, `TURN_CREDENTIAL` | Static TURN credentials |
-| `TURN_SECRET`, `TURN_TTL` | Shared secret for short-lived TURN credentials (coturn `use-auth-secret`), and their lifetime in seconds |
+| `TURN_SECRET`, `TURN_TTL` | Shared secret for short-lived TURN credentials (coturn `use-auth-secret`), and their lifetime in seconds (default 3600) |
 
-Browsers fetch this configuration from `GET /config`, which is never cached.
+`GET /config` serves the STUN list to anyone, and is never cached. TURN credentials are sent only over the signaling socket to people admitted to a room, and are renewed before they expire.
 
 ## Deployment
 
@@ -187,11 +187,16 @@ Browsers fetch this configuration from `GET /config`, which is never cached.
 ```bash
 docker compose up -d                                   # DropLink on port 3000
 
-TURN_HOST=turn.example.com TURN_SECRET=$(openssl rand -hex 32) \
+TURN_HOST=turn.example.com TURN_EXTERNAL_IP=203.0.113.10 TURN_SECRET=$(openssl rand -hex 32) \
   docker compose --profile turn up -d                  # plus a coturn relay
 ```
 
-Put it behind HTTPS. With your own TURN server and `STUN_URLS=none`, the browsers contact only your servers. The bundled coturn configuration refuses to relay into private address ranges.
+Put it behind HTTPS. With your own TURN server and `STUN_URLS=none`, the browsers contact only your servers.
+
+The relay is locked down:
+- Credentials go only to browsers admitted to a room, and they expire after `TURN_TTL` seconds (default 1 hour).
+- It refuses to reach private, loopback and link-local addresses (including cloud metadata) and the host itself.
+- Per-user and total quotas limit how much it can be used.
 
 ### Vercel
 
