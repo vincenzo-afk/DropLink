@@ -157,4 +157,22 @@
   }
 
   Object.assign(Secure, { seal, open });
+
+  // ---- Sealed introduction (shown to the owner when approving a device) -----
+  // Readable only with the invite secret, so the relaying server learns nothing.
+  async function introKey(secret) {
+    const base = await subtle.importKey('raw', fromBase64Url(secret), 'HKDF', false, ['deriveKey']);
+    return subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('droplink-intro-v2'), info: new Uint8Array() },
+      base,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  const sealIntro = async (secret, intro) => toBase64Url(await seal(await introKey(secret), 0, intro));
+  const openIntro = async (secret, text) => (await open(new Map([[0, await introKey(secret)]]), fromBase64Url(text))).json;
+
+  Object.assign(Secure, { sealIntro, openIntro });
 })(typeof window === 'undefined' ? globalThis : window);

@@ -61,3 +61,11 @@ test('safety numbers match from both sides', async () => {
   assert.match(n, /^\d{5}( \d{5}){3}$/);
   assert.strictEqual(n, await S.safetyNumber(b.publicRaw, a.publicRaw));
 });
+
+test('introductions are readable only with the invite secret', async () => {
+  const secret = S.createSecret();
+  const sealed = await S.sealIntro(secret, { name: 'Bob' });
+  assert.ok(!sealed.includes('Bob'));
+  assert.strictEqual((await S.openIntro(secret, sealed)).name, 'Bob');
+  await assert.rejects(S.openIntro(S.createSecret(), sealed));
+});
