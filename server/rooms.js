@@ -157,4 +157,16 @@ Object.assign(RoomService.prototype, {
   },
 });
 
+// ---- Owner controls -----------------------------------------------------------
+Object.assign(RoomService.prototype, {
+  setPolicy(code, userId, { locked, approval } = {}) {
+    return this.update(code, (room) => {
+      if (room.owner !== userId) return { error: 'NOT_OWNER' };
+      if (typeof locked === 'boolean') room.locked = locked;
+      if (typeof approval === 'boolean') room.approval = approval;
+      return { policy: policyOf(room) };
+    });
+  },
+});
+
 module.exports = { RoomService, generateRoomCode };
