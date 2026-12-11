@@ -113,4 +113,19 @@
   }
 
   Object.assign(Secure, { createIdentity, createHello, verifyHello });
+
+  // ---- Peer verification ----------------------------------------------------
+  /** Same 20 digits on both screens means nobody is in the middle. */
+  async function safetyNumber(identityA, identityB) {
+    const [first, second] = [identityA, identityB].sort((a, b) => toBase64Url(a).localeCompare(toBase64Url(b)));
+    const digest = new Uint8Array(await subtle.digest('SHA-256', concat(first, second)));
+    const groups = [];
+    for (let i = 0; i < 4; i++) {
+      const n = new DataView(digest.buffer).getUint32(i * 4);
+      groups.push(String(n % 100000).padStart(5, '0'));
+    }
+    return groups.join(' ');
+  }
+
+  Object.assign(Secure, { safetyNumber });
 })(typeof window === 'undefined' ? globalThis : window);
