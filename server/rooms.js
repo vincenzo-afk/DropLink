@@ -68,4 +68,27 @@ class RoomService {
 const peersOf = (room, userId) => Object.keys(room.members).filter((id) => id !== userId);
 const policyOf = (room) => ({ locked: room.locked, approval: room.approval });
 
+// ---- Invitations: high entropy, expiring, optionally single use -------------
+const MAX_INVITES = 20;
+const MAX_INVITE_TTL_S = 24 * 60 * 60;
+
+Object.assign(RoomService.prototype, {
+  createInvite(code, userId, { ttlSeconds, once } = {}) {
+    return this.update(code, (room) => {
+      if (room.owner !== userId) return { error: 'NOT_OWNER' };
+      const ttl = Math.min(MAX_INVITE_TTL_S, Math.max(60, Number(ttlSeconds) || 3600));
+      const ticket = secretToken();
+      const expiresAt = Date.now() + ttl * 1000;
+      for (const [id, invite] of Object.entries(room.invites)) {
+        if (invite.expiresAt <= Date.now()) delete room.invites[id];
+      }
+      const ids = Object.keys(room.invites);
+      if (ids.length >= MAX_INVITES) delete room.invites[ids[0]];
+      // Only the hash is kept; a leaked store cannot be used to join.
+      room.invites[hash(ticket)] = { expiresAt, once: Boolean(once) };
+      return { ticket, expiresAt, once: Boolean(once) };
+    });
+  },
+});
+
 module.exports = { RoomService, generateRoomCode };
