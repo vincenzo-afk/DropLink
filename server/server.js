@@ -19,6 +19,7 @@ const express = require('express');
 const compression = require('compression');
 const { WebSocketServer } = require('ws');
 
+const { SECURITY_HEADERS } = require('./headers');
 const roomManager = require('./roomManager');
 const { attachSignaling } = require('./signaling');
 
@@ -73,14 +74,9 @@ function previewAllowed(address) {
 }
 
 app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.set(SECURITY_HEADERS);
   next();
 });
-
-app.disable('x-powered-by');
-app.use(compression());
 app.use(express.static(CLIENT_DIR));
 
 // Friendly explicit routes (static middleware already covers these, but
