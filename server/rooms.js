@@ -169,4 +169,20 @@ Object.assign(RoomService.prototype, {
   },
 });
 
+Object.assign(RoomService.prototype, {
+  decide(code, userId, target, approve) {
+    return this.update(code, (room) => {
+      if (room.owner !== userId) return { error: 'NOT_OWNER' };
+      const waiting = room.pending[target];
+      if (!waiting) return { error: 'NO_SUCH_REQUEST' };
+      delete room.pending[target];
+      if (!approve) return { approved: false };
+      const { intro, ...member } = waiting;
+      const peers = peersOf(room, target);
+      room.members[target] = { ...member, seen: Date.now() };
+      return { approved: true, peers, owner: room.owner, policy: policyOf(room) };
+    });
+  },
+});
+
 module.exports = { RoomService, generateRoomCode };
