@@ -46,6 +46,10 @@
 
   const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
+  // Each tab streams large incoming files into its own folder, so leaving a room
+  // in one tab never deletes files another tab is still receiving or holding.
+  const TAB_FOLDER = `${Date.now()}-${Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+
   async function tempDirectory() {
     try {
       const rootDir = await navigator.storage.getDirectory();
@@ -82,8 +86,13 @@
       /* not supported */
     }
     const dir = await tempDirectory();
-    if (dir) {
-      for await (const handle of dir.values()) {
+    // Temporary files sit in one folder per tab.
+    const walk = async (folder) => {
+      for await (const handle of folder.values()) {
+        if (handle.kind === 'directory') {
+          await walk(handle);
+          continue;
+        }
         audit.tempFiles++;
         try {
           audit.tempBytes += (await handle.getFile()).size;
@@ -91,7 +100,8 @@
           /* in use */
         }
       }
-    }
+    };
+    if (dir) await walk(dir).catch(() => {});
     try {
       audit.caches = await caches.keys();
     } catch {
@@ -102,10 +112,12 @@
     return audit;
   }
 
-  async function clearTempFiles() {
+  /** Remove temporary files: this tab's only, or with `allTabs` every tab's. */
+  async function clearTempFiles({ allTabs = false } = {}) {
     try {
       const rootDir = await navigator.storage.getDirectory();
-      await rootDir.removeEntry('droplink-tmp', { recursive: true });
+      if (allTabs) await rootDir.removeEntry('droplink-tmp', { recursive: true });
+      else await (await rootDir.getDirectoryHandle('droplink-tmp')).removeEntry(TAB_FOLDER, { recursive: true });
     } catch {
       /* nothing there */
     }
@@ -209,7 +221,7 @@
         `Offline app cache: ${audit.caches.join(', ') || 'none'}${audit.serviceWorker ? ' (installed app support active)' : ''}`,
         audit.estimate ? `Browser storage used by this site: ${bytes(audit.estimate.usage || 0)}` : 'Storage estimate unavailable',
       ]),
-      action('Clear temporary files', clearTempFiles),
+      action('Clear temporary files (all tabs)', () => clearTempFiles({ allTabs: true })),
       action('Forget saved name and settings', () => cleanup({ everything: true })),
       action('Clear offline cache', async () => Promise.all((await caches.keys()).map((k) => caches.delete(k))))
     );
@@ -217,5 +229,5 @@
     body.replaceChildren(leaves, network, stored);
   }
 
-  root.DropLinkPrivacyCenter = { render, cleanup, storageAudit, thirdParties, violations, clearTempFiles };
+  root.DropLinkPrivacyCenter = { render, cleanup, storageAudit, thirdParties, violations, clearTempFiles, TAB_FOLDER };
 })(window);

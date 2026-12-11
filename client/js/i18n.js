@@ -145,7 +145,7 @@
     ['What leaves this browser', 'Qué sale de este navegador', 'Ce qui quitte ce navigateur', 'Was diesen Browser verlässt', 'इस ब्राउज़र से क्या बाहर जाता है'],
     ['Network requests on this page', 'Solicitudes de red en esta página', 'Requêtes réseau sur cette page', 'Netzwerkanfragen auf dieser Seite', 'इस पेज के नेटवर्क अनुरोध'],
     ['Stored on this device', 'Guardado en este dispositivo', 'Stocké sur cet appareil', 'Auf diesem Gerät gespeichert', 'इस डिवाइस पर संग्रहीत'],
-    ['Clear temporary files', 'Borrar archivos temporales', 'Effacer les fichiers temporaires', 'Temporäre Dateien löschen', 'अस्थायी फ़ाइलें हटाएँ'],
+    ['Clear temporary files (all tabs)', 'Borrar archivos temporales (todas las pestañas)', 'Effacer les fichiers temporaires (tous les onglets)', 'Temporäre Dateien löschen (alle Tabs)', 'अस्थायी फ़ाइलें हटाएँ (सभी टैब)'],
     ['Forget saved name and settings', 'Olvidar nombre y ajustes guardados', 'Oublier le nom et les paramètres', 'Gespeicherten Namen und Einstellungen vergessen', 'सहेजा नाम और सेटिंग्स भूलें'],
     ['Clear offline cache', 'Borrar caché sin conexión', 'Effacer le cache hors ligne', 'Offline-Cache löschen', 'ऑफ़लाइन कैश हटाएँ'],
     ['Verify', 'Verificar', 'Vérifier', 'Prüfen', 'सत्यापित करें'],

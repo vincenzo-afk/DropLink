@@ -111,13 +111,16 @@
   async function getTempDirectory() {
     if (!tempDirectory) {
       const root = await navigator.storage.getDirectory();
-      tempDirectory = await root.getDirectoryHandle('droplink-tmp', { create: true });
+      const shared = await root.getDirectoryHandle('droplink-tmp', { create: true });
       // Remove leftovers from tabs that closed without cleaning up.
-      for await (const name of tempDirectory.keys()) {
+      for await (const name of shared.keys()) {
         if (Date.now() - Number(name.split('-')[0]) > 24 * 60 * 60 * 1000) {
-          tempDirectory.removeEntry(name).catch(() => {});
+          shared.removeEntry(name, { recursive: true }).catch(() => {});
         }
       }
+      // This tab's own folder, which leaving the room removes.
+      const folder = window.DropLinkPrivacyCenter?.TAB_FOLDER || `${Date.now()}-tab`;
+      tempDirectory = await shared.getDirectoryHandle(folder, { create: true });
     }
     return tempDirectory;
   }
