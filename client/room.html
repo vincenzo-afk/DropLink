@@ -7,10 +7,14 @@
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="icon" type="image/x-icon" href="assets/favicon.ico" />
   <meta name="theme-color" content="#0F1011" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="assets/icon-192.png" />
   <script src="js/theme.js"></script>
   <link rel="stylesheet" href="css/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#chatInput">Skip to chat</a>
+  <a class="skip-link" href="#dropZone">Skip to files</a>
   <nav class="navbar">
     <a href="index.html" class="navbar__brand">
       <img src="assets/logo.svg" alt="" width="30" height="30" />
@@ -23,6 +27,11 @@
           <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
         </svg>
       </button>
+      <button id="installBtn" class="btn btn--ghost btn--small" type="button" hidden>Install app</button>
+      <button class="btn btn--ghost btn--small" type="button" data-open="privacyModal" title="Privacy dashboard (Alt+P)">Privacy</button>
+      <button class="btn btn--ghost btn--small" type="button" data-open="diagModal" title="Connection diagnostics (Alt+N)">Network</button>
+      <button class="btn btn--ghost btn--small" type="button" data-open="settingsModal" title="Settings (Alt+G)">Settings</button>
+      <button class="icon-btn" type="button" data-open="shortcutsModal" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
       <button id="leaveRoomBtn" class="btn btn--ghost btn--small" type="button">Leave room</button>
       <a href="https://github.com/vincenzo-afk/droplink" target="_blank" rel="noopener noreferrer" class="icon-btn" title="View on GitHub" aria-label="View source on GitHub">
         <svg viewBox="0 0 24 24" fill="currentColor">
@@ -35,7 +44,7 @@
   <main class="room-shell">
     <h1 class="visually-hidden">DropLink room</h1>
 
-    <aside class="panel card sidebar">
+    <aside class="panel card sidebar" data-panel="people">
       <div class="sidebar__section">
         <h2 class="panel__title">Room code</h2>
         <div class="room-code-display">
@@ -111,8 +120,12 @@
       </div>
     </aside>
 
-    <section class="main-column">
-      <div id="dropZone" class="drop-zone">
+    <section class="main-column" data-panel="files">
+      <section id="stage" class="panel card stage" aria-label="Shared screens" hidden>
+        <div id="stageTiles" class="stage-tiles"></div>
+      </section>
+
+      <div id="dropZone" class="drop-zone" tabindex="-1">
         <span class="drop-zone__icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7 9l5-5 5 5M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></svg>
         </span>
@@ -127,6 +140,17 @@
       </div>
 
       <div id="recipients" class="recipients" hidden></div>
+
+      <div id="stagingTray" class="panel card staging" hidden>
+        <div class="panel__header">
+          <h2 class="panel__title">Review before sending</h2>
+          <div class="panel__tools">
+            <button id="stagingCancel" class="btn btn--ghost btn--small" type="button">Cancel</button>
+            <button id="stagingSend" class="btn btn--primary btn--small" type="button">Send</button>
+          </div>
+        </div>
+        <div id="stagingList" class="staging-list"></div>
+      </div>
 
       <div class="panel card">
         <div class="panel__header">
@@ -146,6 +170,7 @@
           <button id="pauseOutgoingBtn" class="btn btn--ghost btn--small" type="button">Pause all</button>
         </div>
         <div id="outgoingList" class="transfer-list"></div>
+        <div id="offlineList" class="transfer-list offline-list"></div>
       </div>
 
       <div class="panel card">
@@ -160,23 +185,180 @@
                 <option value="3600">1 hour</option>
               </select>
             </label>
+            <button id="saveDirBtn" class="btn btn--ghost btn--small" type="button" hidden>Save to folder…</button>
             <button id="downloadAllBtn" class="btn btn--ghost btn--small" type="button" hidden>Download all</button>
           </div>
         </div>
+        <p id="saveDirName" class="hint" hidden></p>
         <div id="receivedList" class="received-list" aria-live="polite"></div>
       </div>
+
+      <details class="panel card history">
+        <summary class="panel__title">Transfer history <span class="hint">(this session only)</span></summary>
+        <div id="historyList" class="history-list"></div>
+      </details>
     </section>
 
-    <section class="panel card chat-panel">
-      <h2 class="panel__title">Chat</h2>
-      <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+    <section class="panel card chat-panel" data-panel="chat">
+      <div class="panel__header">
+        <h2 class="panel__title">Chat</h2>
+        <div class="call-bar">
+          <button id="callBtn" class="btn btn--secondary btn--small" type="button">Start call</button>
+          <button id="muteBtn" class="btn btn--ghost btn--small" type="button" aria-pressed="false" hidden>Mute</button>
+          <button id="shareBtn" class="btn btn--ghost btn--small" type="button" aria-pressed="false">Share screen</button>
+        </div>
+      </div>
+      <div id="callStatus" class="hint" role="status"></div>
+      <div id="callAudio" hidden></div>
+      <div class="chat-tools">
+        <input id="chatSearch" class="input input--inline" type="search" placeholder="Search messages" aria-label="Search messages" />
+        <span id="chatSearchCount" class="hint" aria-live="polite"></span>
+        <label class="check">Disappear
+          <select id="chatTtl" class="input input--inline" aria-label="Messages disappear after">
+            <option value="0">never</option>
+            <option value="60">1 minute</option>
+            <option value="600">10 minutes</option>
+            <option value="3600">1 hour</option>
+          </select>
+        </label>
+      </div>
+      <div id="chatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="Messages"></div>
       <div id="typingIndicator" class="typing-indicator" aria-live="polite"></div>
+      <div id="replyBar" class="reply-bar" hidden>
+        <span id="replyText"></span>
+        <button id="replyCancel" class="link-btn" type="button">Cancel</button>
+      </div>
       <form id="chatForm" class="chat-form">
-        <input id="chatInput" class="input" type="text" aria-label="Message" placeholder="Message this room…" autocomplete="off" maxlength="1000" />
+        <button id="chatAttachBtn" class="icon-btn" type="button" title="Attach a file or image" aria-label="Attach a file or image">+</button>
+        <input id="chatFileInput" type="file" multiple hidden />
+        <textarea id="chatInput" class="input chat-input" rows="1" aria-label="Message" placeholder="Message this room…" title="Markdown supported: **bold**, _italic_, `code`, > quote, - list. Shift+Enter for a new line." autocomplete="off" maxlength="4000"></textarea>
+        <button id="voiceBtn" class="btn btn--ghost btn--small" type="button" aria-pressed="false" title="Record a voice message">Voice</button>
         <button class="btn btn--primary" type="submit">Send</button>
       </form>
     </section>
   </main>
+
+  <nav class="mobile-tabs" aria-label="Sections" role="tablist">
+    <button type="button" role="tab" data-tab-button="files">Files</button>
+    <button type="button" role="tab" data-tab-button="chat">Chat</button>
+    <button type="button" role="tab" data-tab-button="people">People</button>
+  </nav>
+
+  <div id="settingsModal" class="modal-overlay">
+    <div class="modal modal--wide card" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal__header">
+        <h3 id="settingsTitle">Settings</h3>
+        <button class="btn btn--ghost btn--small" type="button" data-close>Close</button>
+      </div>
+      <div class="settings-links">
+        <button class="btn btn--ghost btn--small" type="button" data-open="privacyModal">Privacy dashboard</button>
+        <button class="btn btn--ghost btn--small" type="button" data-open="diagModal">Connection diagnostics</button>
+        <button class="btn btn--ghost btn--small" type="button" data-open="shortcutsModal">Keyboard shortcuts</button>
+      </div>
+      <div class="settings-grid">
+        <fieldset>
+          <legend>Language and appearance</legend>
+          <label class="field">Language
+            <select class="input" data-setting="lang" id="setLang">
+              <option value="">Browser default</option>
+              <option value="en">English</option>
+              <option value="es">Español</option>
+              <option value="fr">Français</option>
+              <option value="de">Deutsch</option>
+              <option value="hi">हिन्दी</option>
+            </select>
+          </label>
+          <label class="field">Accent colour
+            <select class="input" data-setting="accent">
+              <option value="indigo">Indigo</option><option value="teal">Teal</option><option value="amber">Amber</option>
+              <option value="rose">Rose</option><option value="green">Green</option>
+            </select>
+          </label>
+          <label class="field">Density
+            <select class="input" data-setting="density"><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select>
+          </label>
+          <label class="field">Text size
+            <select class="input" data-setting="textSize"><option value="normal">Normal</option><option value="large">Large</option></select>
+          </label>
+        </fieldset>
+        <fieldset>
+          <legend>Notifications and sounds</legend>
+          <table class="notify-table">
+            <thead><tr><th scope="col">Event</th><th scope="col">Sound</th><th scope="col">Desktop</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">New messages</th><td><input type="checkbox" data-event="message" data-channel="sound" aria-label="Sound for new messages" /></td><td><input type="checkbox" data-event="message" data-channel="desktop" aria-label="Desktop notification for new messages" /></td></tr>
+              <tr><th scope="row">Incoming files</th><td><input type="checkbox" data-event="request" data-channel="sound" aria-label="Sound for incoming files" /></td><td><input type="checkbox" data-event="request" data-channel="desktop" aria-label="Desktop notification for incoming files" /></td></tr>
+              <tr><th scope="row">Finished transfers</th><td><input type="checkbox" data-event="done" data-channel="sound" aria-label="Sound for finished transfers" /></td><td><input type="checkbox" data-event="done" data-channel="desktop" aria-label="Desktop notification for finished transfers" /></td></tr>
+              <tr><th scope="row">People joining</th><td><input type="checkbox" data-event="join" data-channel="sound" aria-label="Sound for people joining" /></td><td><input type="checkbox" data-event="join" data-channel="desktop" aria-label="Desktop notification for people joining" /></td></tr>
+              <tr><th scope="row">Calls</th><td><input type="checkbox" data-event="call" data-channel="sound" aria-label="Sound for calls" /></td><td><input type="checkbox" data-event="call" data-channel="desktop" aria-label="Desktop notification for calls" /></td></tr>
+            </tbody>
+          </table>
+          <label class="field">Volume <input type="range" min="0" max="1" step="0.1" data-setting="volume" /></label>
+          <p id="notifyPermission" class="hint"></p>
+          <div class="button-pair">
+            <button id="enableNotifyBtn" class="btn btn--ghost btn--small" type="button">Allow desktop notifications</button>
+            <button id="testSoundBtn" class="btn btn--ghost btn--small" type="button">Test sound</button>
+          </div>
+          <p class="hint">Sounds and notifications appear only while this tab is in the background.</p>
+        </fieldset>
+        <fieldset>
+          <legend>Privacy</legend>
+          <label class="check"><input type="checkbox" data-setting="strict" id="strictToggle" /> Strict privacy mode (no third-party servers or link details)</label>
+          <label class="check"><input type="checkbox" data-setting="stripExif" /> Remove location and camera data from photos</label>
+          <label class="check"><input type="checkbox" data-setting="linkDetails" /> Show link details in chat (built locally, nothing is fetched)</label>
+          <label class="check"><input type="checkbox" data-setting="cleanupOnLeave" /> Forget my name and settings when I leave a room</label>
+          <p class="hint">Strict mode applies to new connections; rejoin to apply it to existing ones.</p>
+        </fieldset>
+        <fieldset>
+          <legend>Transfers</legend>
+          <label class="check"><input type="checkbox" data-setting="reviewBeforeSend" /> Review every file before sending (dropped files are always reviewed)</label>
+          <label class="field">If someone leaves, keep their unsent files
+            <select class="input" data-setting="offlineKeep">
+              <option value="0">no, cancel them</option>
+              <option value="600">for 10 minutes</option>
+              <option value="3600">for 1 hour</option>
+              <option value="86400">until I leave</option>
+            </select>
+          </label>
+          <p class="hint">Queued files stay in this tab's memory only and are resent if the same person comes back.</p>
+        </fieldset>
+      </div>
+    </div>
+  </div>
+
+  <div id="privacyModal" class="modal-overlay">
+    <div class="modal modal--wide card" role="dialog" aria-modal="true" aria-labelledby="privacyTitle">
+      <div class="modal__header">
+        <h3 id="privacyTitle">Privacy dashboard</h3>
+        <button class="btn btn--ghost btn--small" type="button" data-close>Close</button>
+      </div>
+      <div id="privacyBody" class="privacy-body"></div>
+    </div>
+  </div>
+
+  <div id="diagModal" class="modal-overlay">
+    <div class="modal modal--wide card" role="dialog" aria-modal="true" aria-labelledby="diagTitle">
+      <div class="modal__header">
+        <h3 id="diagTitle">Connection diagnostics</h3>
+        <button class="btn btn--ghost btn--small" type="button" data-close>Close</button>
+      </div>
+      <div id="diagBody" class="diag-body"></div>
+      <div class="diag-test">
+        <button id="diagTestBtn" class="btn btn--secondary btn--small" type="button">Test this network</button>
+        <div id="diagTest" class="hint" aria-live="polite"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="shortcutsModal" class="modal-overlay">
+    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+      <div class="modal__header">
+        <h3 id="shortcutsTitle">Keyboard shortcuts</h3>
+        <button class="btn btn--ghost btn--small" type="button" data-close>Close</button>
+      </div>
+      <div id="shortcutsList" class="shortcuts-list"></div>
+    </div>
+  </div>
 
   <div id="previewModal" class="modal-overlay">
     <div class="modal modal--wide card" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
@@ -188,7 +370,7 @@
     </div>
   </div>
 
-  <div id="gate" class="modal-overlay">
+  <div id="gate" class="modal-overlay" data-dismiss="no">
     <form id="gateForm" class="modal card" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
       <h3 id="gateTitle">Room password</h3>
       <p id="gateText"></p>
@@ -197,8 +379,12 @@
     </form>
   </div>
 
-  <div id="toastHost" class="toast-host"></div>
+  <div id="toastHost" class="toast-host" role="status" aria-live="polite"></div>
 
+  <script src="js/settings.js"></script>
+  <script src="js/privacy-center.js"></script>
+  <script defer src="js/i18n.js"></script>
+  <script defer src="js/ux.js"></script>
   <script defer src="vendor/qrcode.min.js"></script>
   <script defer src="js/secure.js"></script>
   <script defer src="js/privacy.js"></script>
@@ -207,6 +393,8 @@
   <script defer src="js/webrtc.js"></script>
   <script defer src="js/files-ui.js"></script>
   <script defer src="js/chat.js"></script>
+  <script defer src="js/media.js"></script>
+  <script defer src="js/netdiag.js"></script>
   <script defer src="js/room.js"></script>
 </body>
 </html>

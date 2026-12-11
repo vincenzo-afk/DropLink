@@ -83,6 +83,11 @@
   const openMembers = new Set(); // rows with owner controls expanded
   const retries = new Map();
   let files = null;
+  let chat = null;
+  let media = null;
+  let diag = null;
+  const relayNext = new Set(); // peers whose next attempt goes through TURN
+  const notify = (...args) => window.DropLinkUX?.notify(...args);
   let policy = { chat: true };
   let isGuest = false;
   const $ = (id) => document.getElementById(id);
@@ -163,11 +168,28 @@
     if (session.protectedRoom && session.password === undefined) {
       session.password = await askPassword('This room is protected. Enter the password you were given.');
     }
+    await loadIceConfig();
     credentials = {
       authKey: await window.DropLinkSecure.deriveRoomAuthKey(session.secret, session.password || ''),
       identity: await window.DropLinkSecure.createIdentity(),
     };
     connect();
+  }
+
+  /** STUN/TURN servers from the server; strict mode keeps only this site's own. */
+  async function loadIceConfig() {
+    const strict = window.DropLinkSettings.get('strict');
+    const ownHost = (url) => String(url).replace(/^(stun|turns?):/, '').split(/[:?]/)[0] === window.location.hostname;
+    let servers = null;
+    try {
+      const response = await fetch('config', { cache: 'no-store' });
+      if (response.ok) servers = (await response.json()).iceServers;
+    } catch {
+      /* keep the built-in list */
+    }
+    servers = servers || window.DropLinkWebRTC.WebRTCManager.iceServers;
+    if (strict) servers = servers.filter((server) => [].concat(server.urls).every(ownHost));
+    window.DropLinkWebRTC.WebRTCManager.setIceServers(servers);
   }
 
   function transmit(message) {
@@ -233,13 +255,19 @@
       if (webrtcManager.peers.has(peerId)) return;
       roomMembers.set(peerId, 'Connecting…');
       peerConnState.set(peerId, 'connecting');
-      webrtcManager.connectToPeer(peerId, 'Connecting…', true);
+      webrtcManager.connectToPeer(peerId, 'Connecting…', true, { relay: relayNext.has(peerId) });
     });
     renderUserList();
   }
 
   function forgetPeer(peerId) {
-    if (files) files.manager.peerGone(peerId);
+    if (files) {
+      files.holdForLater(peerId); // offline queue, if enabled
+      files.manager.peerGone(peerId);
+    }
+    chat?.peerLeft(peerId);
+    media?.peerLeft(peerId);
+    relayNext.delete(peerId);
     roster.delete(peerId);
     routes.delete(peerId);
     if (webrtcManager) webrtcManager.closePeer(peerId);
@@ -257,6 +285,9 @@
     sessionStorage.removeItem(SESSION_KEY);
     if (webrtcManager) webrtcManager.closeAll();
     if (files) await files.wipe().catch(() => {});
+    chat?.wipe();
+    media?.wipe();
+    await window.DropLinkPrivacyCenter.cleanup({ everything: window.DropLinkSettings.get('cleanupOnLeave') }).catch(() => {});
     credentials = null;
     session = {}; // late events during navigation must not throw
     window.location.href = 'index.html';
@@ -411,7 +442,25 @@
       const { peerId, state } = e.detail;
       // 'connected' is only shown once the encrypted handshake completes.
       if (state === 'failed' || state === 'closed') peerConnState.set(peerId, 'disconnected');
+      // A link that stays 'disconnected' (network change, sleep) is rebuilt
+      // instead of waiting ~30s for ICE to give up; transfers then resume.
+      if (state === 'disconnected') {
+        setTimeout(() => {
+          if (webrtcManager.peers.get(peerId)?.pc.connectionState === 'disconnected') webrtcManager.closePeer(peerId);
+        }, 5000);
+      }
       renderUserList();
+    });
+
+    webrtcManager.addEventListener('peer-failed', (e) => {
+      const { peerId, reason, relayTried } = e.detail;
+      diag?.recordFailure(peerId, reason);
+      if (!relayTried && window.DropLinkWebRTC.WebRTCManager.relayAvailable) {
+        relayNext.add(peerId); // automatic fallback: the next attempt is relayed
+        toast(`Direct connection to ${roomMembers.get(peerId) || 'someone'} failed; retrying through the relay.`, 'info');
+      } else {
+        toast(`Could not connect to ${roomMembers.get(peerId) || 'someone'}: ${reason}`, 'error');
+      }
     });
 
     webrtcManager.addEventListener('peer-connected', (e) => {
@@ -424,8 +473,11 @@
       renderUserList();
       files.renderRecipients();
       files.manager.peerReady(peerId);
+      files.resumeFor(peerId);
+      media.peerConnected(peerId);
       refreshRoutes();
       toast(`${name} connected securely`, 'success');
+      notify('join', `${name} joined the room`);
     });
 
     webrtcManager.addEventListener('peer-rekeyed', (e) => {
@@ -452,17 +504,8 @@
 
     webrtcManager.addEventListener('typing', (e) => mayHear(e.detail.peerId) && showTyping(e.detail.username));
 
-    webrtcManager.addEventListener('chat-message', (e) => {
-      // Permissions are enforced by every receiver, not just the sender's UI.
-      if (!mayHear(e.detail.peerId)) return;
-      hideTyping();
-      window.DropLinkChat.renderMessage(el.chatMessages, {
-        username: e.detail.username,
-        text: e.detail.text,
-        timestamp: e.detail.timestamp,
-        isLocal: false,
-      });
-    });
+    webrtcManager.addEventListener('chat-event', (e) => chat.handle(e.detail.peerId, e.detail.username, e.detail.msg));
+    webrtcManager.addEventListener('call-event', (e) => media.handle(e.detail.peerId, e.detail.msg).catch((err) => console.warn('DropLink:', err)));
 
   }
 
@@ -487,7 +530,40 @@
       roomCode: () => session.roomCode,
     });
     setInterval(refreshRoutes, 3000);
+
+    const nameOf = (peerId) => roomMembers.get(peerId) || 'someone';
+    chat = window.DropLinkChat.create({
+      link: () => webrtcManager,
+      selfName: username,
+      nameOf,
+      mayHear,
+      canChat: () => !el.chatInput.disabled,
+      toast,
+      notify,
+      onRemote: hideTyping,
+    });
+    media = window.DropLinkMedia.create({
+      link: () => webrtcManager,
+      selfId: () => session.userId,
+      nameOf,
+      toast,
+      notify,
+      onChange: renderUserList,
+    });
+    diag = window.DropLinkNetDiag.create({ link: () => webrtcManager, media: () => media, nameOf, onQuality: renderUserList });
+    $('diagModal').addEventListener('modal-open', () => diag.poll().then(diag.render));
+    $('privacyModal').addEventListener('modal-open', () => window.DropLinkPrivacyCenter.render());
   }
+
+  // Back online after a network change: rebuild broken links straight away.
+  window.addEventListener('online', () => {
+    if (!webrtcManager) return;
+    roomMembers.forEach((name, peerId) => {
+      if (peerId === session.userId || webrtcManager.peers.get(peerId)?.connected) return;
+      retries.delete(peerId);
+      scheduleReconnect(peerId);
+    });
+  });
 
   /** A failed link to someone still in the room is rebuilt, with backoff. */
   function scheduleReconnect(peerId) {
@@ -587,10 +663,10 @@
 
   function applyPermissions() {
     $('invitePanel').hidden = !mayInvite();
-    const chat = policy.chat !== false && may('chat');
-    el.chatInput.disabled = !chat;
-    el.chatInput.placeholder = chat ? 'Message this room…' : 'Chat is turned off';
-    el.chatForm.querySelector('button').disabled = !chat;
+    const allowed = policy.chat !== false && may('chat');
+    el.chatInput.disabled = !allowed;
+    el.chatInput.placeholder = allowed ? 'Message this room…' : 'Chat is turned off';
+    el.chatForm.querySelectorAll('button').forEach((button) => (button.disabled = !allowed));
     $('pickFilesBtn').disabled = $('pickFolderBtn').disabled = !may('send');
   }
 
@@ -669,7 +745,16 @@
       const li = document.createElement('li');
       li.className = 'user-item';
       const route = { local: 'direct (local network)', direct: 'direct P2P', relay: 'relayed' }[routes.get(userId)];
-      const tags = [userId === ownerId && 'owner', roster.get(userId)?.guest && 'guest', !isSelf && route].filter(Boolean);
+      const quality = !isSelf && diag?.quality(userId);
+      const tags = [
+        userId === ownerId && 'owner',
+        roster.get(userId)?.guest && 'guest',
+        !isSelf && route,
+        quality && `${quality} connection`,
+        !isSelf && media?.inCall(userId) && 'in call',
+        isSelf && media?.active() && 'in call',
+        !isSelf && media?.isSharing(userId) && 'sharing screen',
+      ].filter(Boolean);
       li.innerHTML = `
         <span class="user-item__dot user-item__dot--${state}"></span>
         <span class="user-item__name">${escapeHtml(name)} <span class="badge">${tags.join(' · ')}</span></span>
@@ -753,23 +838,7 @@
     return div.innerHTML;
   }
 
-  // ---- Chat ---------------------------------------------------------------
-  if (el.chatForm) {
-    el.chatForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const text = el.chatInput.value.trim();
-      if (!text || !webrtcManager) return;
-      if (webrtcManager.getConnectedCount() === 0) {
-        toast('No one is connected yet — your message was not sent.', 'error');
-        return;
-      }
-      el.chatInput.value = ''; // clear at once so typing feels instant
-
-      const { timestamp } = await webrtcManager.sendChat(text);
-      window.DropLinkChat.renderMessage(el.chatMessages, { username: `${username} (you)`, text, timestamp, isLocal: true });
-    });
-  }
-
+  // ---- Typing indicator (messages themselves live in chat.js) -----------------
   const typingEl = document.getElementById('typingIndicator');
   let typingTimer = null;
   let lastTypingSent = 0;
