@@ -61,16 +61,20 @@
 
     // A form submit, so Enter in the name field creates a room too.
     const startForm = document.getElementById('startForm');
+    const passwordInput = document.getElementById('passwordInput');
     if (startForm) {
       startForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        const username = resolveUsername(usernameInput);
-        window.location.href = `room.html?action=create&username=${encodeURIComponent(username)}`;
+        resolveUsername(usernameInput);
+        // Handed to the room page through tab storage, never through the URL.
+        sessionStorage.removeItem('droplink:session');
+        sessionStorage.setItem('droplink:new-password', passwordInput.value);
+        window.location.href = 'room.html#create';
       });
     }
 
     const joinForm = document.getElementById('joinRoomForm');
-    const joinCodeInput = document.getElementById('joinCodeInput');
+    const joinLinkInput = document.getElementById('joinLinkInput');
     const joinError = document.getElementById('joinError');
     const joinModal = document.getElementById('joinModal');
     const joinRoomBtn = document.getElementById('joinRoomBtn');
@@ -82,9 +86,9 @@
         // the modal again (prevents an old validation message carrying
         // over into a fresh join attempt).
         showError(joinError, '');
-        if (joinCodeInput) joinCodeInput.value = '';
+        if (joinLinkInput) joinLinkInput.value = '';
         joinModal.classList.add('is-open');
-        if (joinCodeInput) joinCodeInput.focus();
+        if (joinLinkInput) joinLinkInput.focus();
       });
     }
     if (joinModalClose && joinModal) {
@@ -105,17 +109,17 @@
     if (joinForm) {
       joinForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        const raw = (joinCodeInput.value || '').trim().toUpperCase();
-        const normalized = raw.startsWith('DL-') ? raw : `DL-${raw}`;
-
-        if (!/^DL-[A-Z0-9]{5}$/.test(normalized)) {
-          showError(joinError, 'Room codes look like DL-82X91.');
+        // The secret lives after '#', which browsers never send to a server.
+        const hash = (joinLinkInput.value.trim().split('#')[1] || '');
+        const invite = new URLSearchParams(hash);
+        if (!invite.get('r') || !invite.get('k') || !invite.get('t')) {
+          showError(joinError, 'That is not a complete DropLink invitation link.');
           return;
         }
-
         showError(joinError, '');
-        const username = resolveUsername(usernameInput);
-        window.location.href = `room.html?action=join&code=${encodeURIComponent(normalized)}&username=${encodeURIComponent(username)}`;
+        resolveUsername(usernameInput);
+        sessionStorage.removeItem('droplink:session');
+        window.location.href = `room.html#${hash}`;
       });
     }
   });

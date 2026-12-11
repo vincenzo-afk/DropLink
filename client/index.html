@@ -41,6 +41,9 @@
       <label for="usernameInput">Display name
         <input id="usernameInput" class="input" type="text" maxlength="32" placeholder="Pick a display name (optional)" autocomplete="nickname" />
       </label>
+      <label for="passwordInput">Room password
+        <input id="passwordInput" class="input" type="password" maxlength="128" placeholder="Optional extra secret" autocomplete="new-password" />
+      </label>
       <div class="start-card__actions">
         <button id="createRoomBtn" class="btn btn--primary btn--large" type="submit">Create room</button>
         <button id="joinRoomBtn" class="btn btn--secondary btn--large" type="button">Join room</button>
@@ -68,13 +71,13 @@
   <div id="joinModal" class="modal-overlay">
     <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="joinTitle">
       <div class="modal__header">
-        <h3 id="joinTitle">Join a room</h3>
+        <h3 id="joinTitle">Join with an invitation</h3>
         <button id="joinModalClose" class="icon-btn" type="button" aria-label="Close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
       <form id="joinRoomForm">
-        <input id="joinCodeInput" class="input input--code" aria-label="Room code" type="text" placeholder="DL-82X91" maxlength="8" autocomplete="off" />
+        <input id="joinLinkInput" class="input" aria-label="Invitation link" type="text" placeholder="Paste the invitation link" autocomplete="off" />
         <span id="joinError" class="form-error" role="alert"></span>
         <button class="btn btn--primary btn--block" type="submit">Join room</button>
       </form>
