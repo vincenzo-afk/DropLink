@@ -29,4 +29,24 @@
   const createSecret = () => toBase64Url(root.crypto.getRandomValues(new Uint8Array(16)));
 
   Object.assign(Secure, { concat, toBase64Url, fromBase64Url, createSecret });
+
+  // ---- Room authentication key (invite secret + optional password) --------
+  const PASSWORD_ITERATIONS = 310000;
+
+  /**
+   * The key that proves "I was invited". With a password set, knowing the
+   * link is not enough: the password is stretched and mixed in.
+   */
+  async function deriveRoomAuthKey(secret, password = '') {
+    const base = await subtle.importKey('raw', concat(fromBase64Url(secret), encoder.encode(password)), 'PBKDF2', false, ['deriveKey']);
+    return subtle.deriveKey(
+      { name: 'PBKDF2', hash: 'SHA-256', iterations: PASSWORD_ITERATIONS, salt: encoder.encode('droplink-auth-v2') },
+      base,
+      { name: 'HMAC', hash: 'SHA-256', length: 256 },
+      false,
+      ['sign', 'verify']
+    );
+  }
+
+  Object.assign(Secure, { deriveRoomAuthKey });
 })(typeof window === 'undefined' ? globalThis : window);
