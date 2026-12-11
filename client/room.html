@@ -40,10 +40,6 @@
         <h2 class="panel__title">Room code</h2>
         <div class="room-code-display">
           <span id="roomCodeValue" class="room-code-display__value">DL-…</span>
-          <div class="room-code-display__actions">
-            <button id="copyCodeBtn" class="btn btn--secondary btn--small" type="button">Copy code</button>
-            <button id="copyLinkBtn" class="btn btn--secondary btn--small" type="button">Copy link</button>
-          </div>
         </div>
         <div class="status-line" role="status">
           <span id="statusDot" class="status-dot status-dot--connecting"></span>
@@ -53,12 +49,42 @@
 
       <div class="sidebar__section">
         <h2 class="panel__title">In this room <span id="userCount" class="count">0</span></h2>
+        <ul id="requestList" class="user-list" aria-live="assertive"></ul>
         <ul id="userList" class="user-list"></ul>
       </div>
 
-      <div class="qr-wrap">
-        <div id="qrCode"></div>
-        <button id="qrDownloadBtn" class="btn btn--ghost btn--small" type="button">Download QR</button>
+      <div id="ownerPanel" class="sidebar__section" hidden>
+        <h2 class="panel__title">Invite</h2>
+        <label class="field">Link expires after
+          <select id="inviteTtl" class="input">
+            <option value="600">10 minutes</option>
+            <option value="3600" selected>1 hour</option>
+            <option value="86400">24 hours</option>
+          </select>
+        </label>
+        <label class="check"><input id="inviteOnce" type="checkbox" /> One-time link</label>
+        <div class="button-pair">
+          <button id="copyLinkBtn" class="btn btn--primary btn--small" type="button">Copy link</button>
+          <button id="newInviteBtn" class="btn btn--secondary btn--small" type="button">New link</button>
+        </div>
+        <div class="qr-wrap">
+          <div id="qrCode"></div>
+          <button id="qrDownloadBtn" class="btn btn--ghost btn--small" type="button">Download QR</button>
+        </div>
+
+        <h2 class="panel__title">Security</h2>
+        <label class="check"><input id="lockToggle" type="checkbox" /> Lock room</label>
+        <label class="check"><input id="approvalToggle" type="checkbox" /> Approve new devices</label>
+        <div class="button-pair">
+          <button id="rotateBtn" class="btn btn--secondary btn--small" type="button">Rotate keys</button>
+          <button id="destroyBtn" class="btn btn--danger btn--small" type="button">Destroy room</button>
+        </div>
+      </div>
+
+      <div class="sidebar__section">
+        <h2 class="panel__title">Privacy</h2>
+        <label class="check"><input id="scrubToggle" type="checkbox" /> Hide file names and photo metadata</label>
+        <label class="check"><input id="clipboardToggle" type="checkbox" checked /> Clear copied links after 60s</label>
       </div>
     </aside>
 
@@ -102,10 +128,20 @@
     </section>
   </main>
 
+  <div id="gate" class="modal-overlay">
+    <form id="gateForm" class="modal card" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
+      <h3 id="gateTitle">Room password</h3>
+      <p id="gateText"></p>
+      <input id="gatePassword" class="input" type="password" aria-label="Room password" autocomplete="off" />
+      <button id="gateSubmit" class="btn btn--primary btn--block" type="submit">Continue</button>
+    </form>
+  </div>
+
   <div id="toastHost" class="toast-host"></div>
 
   <script defer src="vendor/qrcode.min.js"></script>
-  <script defer src="js/crypto.js"></script>
+  <script defer src="js/secure.js"></script>
+  <script defer src="js/privacy.js"></script>
   <script defer src="js/webrtc.js"></script>
   <script defer src="js/chat.js"></script>
   <script defer src="js/room.js"></script>
