@@ -4,11 +4,11 @@
  * Pure UI layer for the room's text chat. All messages are already
  * plaintext by the time they reach this file — encryption/decryption
  * happens in webrtc.js via crypto.js. This module just renders bubbles,
- * timestamps, and does best-effort link previews.
+ * timestamps. Links are clickable but never fetched: a preview service
+ * would learn every URL shared in the room.
  */
 
 const URL_PATTERN = /(https?:\/\/[^\s<]+[^\s<.,:;"')\]!?])/gi;
-const previewCache = new Map();
 
 function formatTimestamp(ms) {
   const date = new Date(ms);
@@ -25,11 +25,6 @@ function escapeHtml(str) {
 function linkifyText(text) {
   const escaped = escapeHtml(text);
   return escaped.replace(URL_PATTERN, (url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
-}
-
-function extractFirstUrl(text) {
-  const matches = text.match(URL_PATTERN);
-  return matches ? matches[0] : null;
 }
 
 /**
@@ -55,35 +50,7 @@ function renderMessage(container, msg) {
   container.appendChild(bubble);
   container.scrollTop = container.scrollHeight;
 
-  const url = extractFirstUrl(msg.text);
-  if (url) attachLinkPreview(bubble, url);
-
   return bubble;
-}
-
-/** Fetches a best-effort <title> for a shared link via the server's tiny proxy. */
-async function attachLinkPreview(bubbleEl, url) {
-  try {
-    let title = previewCache.get(url);
-    if (title === undefined) {
-      const res = await fetch(`/api/preview?url=${encodeURIComponent(url)}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      title = data.title;
-      previewCache.set(url, title);
-    }
-    if (!title) return;
-
-    const card = document.createElement('a');
-    card.className = 'chat-link-preview';
-    card.href = url;
-    card.target = '_blank';
-    card.rel = 'noopener noreferrer';
-    card.innerHTML = `<span class="chat-link-preview__icon">🔗</span><span class="chat-link-preview__title">${escapeHtml(title)}</span>`;
-    bubbleEl.appendChild(card);
-  } catch (err) {
-    // Silent failure — the raw link is already clickable.
-  }
 }
 
 function renderSystemMessage(container, text) {

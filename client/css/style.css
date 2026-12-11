@@ -591,20 +591,6 @@ button, input { font-family: inherit; }
 .chat-bubble__time { color: var(--text-muted); font-family: var(--font-mono); }
 .chat-bubble__body { overflow-wrap: anywhere; white-space: pre-wrap; }
 
-.chat-link-preview {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-1);
-  color: var(--text-secondary);
-  font-size: 0.75rem;
-  text-decoration: none;
-}
-
 .chat-system-message { color: var(--text-muted); font-size: 0.75rem; text-align: center; }
 .chat-form { display: flex; gap: 8px; }
 .chat-form .btn { height: 36px; }
