@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "start": "node server/server.js",
-    "dev": "nodemon server/server.js",
+    "dev": "node --watch server/server.js",
     "test": "node --test --test-timeout=60000 test/integration.test.js test/secure.test.js test/rooms.test.js test/sha256.test.js test/transfer.test.js",
     "test:e2e": "node --test --test-timeout=150000 --test-concurrency=1 test/e2e.browser.test.js",
     "audit:security": "node scripts/security-audit.js"
@@ -31,7 +31,6 @@
   },
   "devDependencies": {
     "ioredis-mock": "^9.0.0",
-    "nodemon": "^3.1.4",
     "playwright-core": "^1.66.0"
   }
 }
