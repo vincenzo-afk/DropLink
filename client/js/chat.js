@@ -20,6 +20,14 @@
   const MAX_ATTACHMENT = 16 * 1024 * 1024;
   const PART = 45000; // bytes per chat-part, ~60 KB as base64
   const INLINE_IMAGES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+  const VOICE_TYPES = ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav'];
+  // Limits on what another browser can make us hold, so a modified client cannot exhaust memory.
+  const MAX_MESSAGES = 500; // oldest messages are dropped beyond this
+  const MAX_PENDING_PER_PEER = 3; // attachments being received from one person at once
+  const MAX_PENDING_BYTES = 64 * 1024 * 1024; // attachment bytes being received from everyone at once
+  const RATE = { messages: 60, perMs: 10000 }; // messages, edits, reactions and deletions per person
+  // Our own messages and reactions. A Symbol cannot collide with any peer id the server assigns.
+  const SELF = Symbol('self');
 
   function formatTimestamp(ms) {
     return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -170,7 +178,7 @@
   };
   const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
-  const kindOf = (mime) => (INLINE_IMAGES.includes(mime) ? 'image' : /^audio\//.test(mime) ? 'voice' : 'file');
+  const kindOf = (mime) => (INLINE_IMAGES.includes(mime) ? 'image' : VOICE_TYPES.includes(mime) ? 'voice' : 'file');
 
   function formatBytes(bytes) {
     if (bytes < 1024) return `${bytes} B`;
@@ -186,15 +194,34 @@
     const settings = root.DropLinkSettings;
     const messages = new Map(); // id -> message
     const incoming = new Map(); // `${peerId}:${aid}` -> { parts, received, message }
+    const recent = new Map(); // peerId -> timestamps of recent chat-msg
     let replyTo = null;
     let editing = null;
+
+    function pendingBytes() {
+      let total = 0;
+      incoming.forEach((p) => (total += p.message.att.size));
+      return total;
+    }
+
+    function dropIncoming(message) {
+      if (message.att?.aid) incoming.delete(`${message.from}:${message.att.aid}`);
+    }
+
+    function rateLimited(peerId) {
+      const now = Date.now();
+      const times = (recent.get(peerId) || []).filter((t) => now - t < RATE.perMs);
+      times.push(now);
+      recent.set(peerId, times);
+      return times.length > RATE.messages;
+    }
 
     /** A one-line, plain-text excerpt for reply quotes. */
     const excerpt = (message, length) =>
       (message.deleted ? 'Message deleted' : message.text || message.att?.name || '').replace(/[*_`~>]/g, '').replace(/\s+/g, ' ').trim().slice(0, length);
 
     function authorName(message) {
-      return message.from === 'me' ? `${selfName} (you)` : message.name;
+      return message.from === SELF ? `${selfName} (you)` : message.name;
     }
 
     function scrollToEnd() {
@@ -205,7 +232,7 @@
     function render(message) {
       const bubble = message.el || el('div');
       message.el = bubble;
-      bubble.className = `chat-bubble ${message.from === 'me' ? 'chat-bubble--local' : 'chat-bubble--remote'}${message.deleted ? ' is-deleted' : ''}`;
+      bubble.className = `chat-bubble ${message.from === SELF ? 'chat-bubble--local' : 'chat-bubble--remote'}${message.deleted ? ' is-deleted' : ''}`;
       bubble.dataset.id = message.id;
       bubble.tabIndex = 0;
       bubble.replaceChildren();
@@ -251,9 +278,9 @@
       const counts = el('div', 'chat-reactions');
       message.reactions.forEach((who, emoji) => {
         if (!who.size) return;
-        const chip = el('button', `chat-reaction${who.has('me') ? ' is-mine' : ''}`, `${emoji} ${who.size}`);
+        const chip = el('button', `chat-reaction${who.has(SELF) ? ' is-mine' : ''}`, `${emoji} ${who.size}`);
         chip.type = 'button';
-        chip.setAttribute('aria-pressed', String(who.has('me')));
+        chip.setAttribute('aria-pressed', String(who.has(SELF)));
         chip.setAttribute('aria-label', `${emoji} reaction, ${who.size}`);
         chip.addEventListener('click', () => react(message, emoji));
         counts.append(chip);
@@ -267,6 +294,10 @@
     function renderAttachment(message) {
       const { att } = message;
       const box = el('div', `chat-attachment chat-attachment--${att.kind}`);
+      if (att.refused) {
+        box.append(el('span', 'chat-attachment__pending', `${att.name} was not received: too many attachments at once.`));
+        return box;
+      }
       if (!att.blob) {
         const pct = att.parts ? Math.floor((100 * (att.received || 0)) / att.parts) : 0;
         box.append(el('span', 'chat-attachment__pending', `Receiving ${att.name} · ${pct}%`));
@@ -318,7 +349,7 @@
       });
       action('React', () => (picker.hidden = !picker.hidden), 'react').setAttribute('aria-haspopup', 'true');
       action('Reply', () => startReply(message), 'reply');
-      if (message.from === 'me') {
+      if (message.from === SELF) {
         if (message.text && !message.att) action('Edit', () => startEdit(message), 'edit');
         action('Delete', () => remove(message), 'delete');
       }
@@ -335,12 +366,14 @@
       messages.set(message.id, message);
       container.append(render(message));
       if (message.ttl) message.timer = setTimeout(() => expire(message), message.ttl * 1000);
-      applySearch();
+      while (messages.size > MAX_MESSAGES) expire(messages.values().next().value);
+      if ($('chatSearch')?.value.trim()) applySearch();
       scrollToEnd();
     }
 
     function expire(message) {
       forget(message);
+      dropIncoming(message);
       message.el?.remove();
       messages.delete(message.id);
     }
@@ -377,7 +410,7 @@
         return true;
       }
       const ttl = Number($('chatTtl')?.value) || 0;
-      const message = { id: randomId(), from: 'me', text, ts: Date.now(), replyTo, ttl };
+      const message = { id: randomId(), from: SELF, text, ts: Date.now(), replyTo, ttl };
       cancelCompose();
       add(message);
       channel().broadcast({ type: 'chat-msg', id: message.id, text, ts: message.ts, replyTo: message.replyTo, ttl });
@@ -398,7 +431,7 @@
       const parts = Math.max(1, Math.ceil(bytes.length / PART));
       const att = { aid: randomId(), name: file.name, mime: file.type || 'application/octet-stream', size: bytes.length, kind, parts };
       const ttl = Number($('chatTtl')?.value) || 0;
-      const message = { id: randomId(), from: 'me', text, ts: Date.now(), replyTo, ttl, att: { ...att, blob: file, received: parts } };
+      const message = { id: randomId(), from: SELF, text, ts: Date.now(), replyTo, ttl, att: { ...att, blob: file, received: parts } };
       cancelCompose();
       add(message);
       const link = channel();
@@ -413,9 +446,9 @@
     function react(message, emoji) {
       if (!canChat()) return toast('Chat is turned off for you in this room.', 'error');
       const who = message.reactions.get(emoji) || new Set();
-      const on = !who.has('me');
-      if (on) who.add('me');
-      else who.delete('me');
+      const on = !who.has(SELF);
+      if (on) who.add(SELF);
+      else who.delete(SELF);
       message.reactions.set(emoji, who);
       render(message);
       channel().broadcast({ type: 'chat-react', id: message.id, emoji, on });
@@ -461,6 +494,7 @@
     function handle(peerId, username, msg) {
       // Permissions are enforced by every receiver, not just the sender's UI.
       if (!mayHear(peerId)) return;
+      if (msg.type !== 'chat-part' && rateLimited(peerId)) return;
       const message = typeof msg.id === 'string' ? messages.get(msg.id) : null;
       switch (msg.type) {
         case 'chat-msg': {
@@ -475,7 +509,11 @@
             const mime = String(msg.att.mime || '').slice(0, 100);
             next.att = { aid: msg.att.aid, name, mime, size, kind: ['image', 'voice', 'file'].includes(msg.att.kind) ? msg.att.kind : 'file', parts, received: 0 };
             if (next.att.kind === 'image' && !INLINE_IMAGES.includes(mime)) next.att.kind = 'file';
-            incoming.set(`${peerId}:${msg.att.aid}`, { chunks: [], message: next });
+            if (next.att.kind === 'voice' && !VOICE_TYPES.includes(mime)) next.att.kind = 'file';
+            const fromPeer = Array.from(incoming.keys()).filter((k) => k.startsWith(`${peerId}:`)).length;
+            if (fromPeer >= MAX_PENDING_PER_PEER || pendingBytes() + size > MAX_PENDING_BYTES || incoming.has(`${peerId}:${msg.att.aid}`)) {
+              next.att.refused = true; // shown as "not received", never buffered
+            } else incoming.set(`${peerId}:${msg.att.aid}`, { chunks: [], message: next });
           }
           add(next);
           onRemote();
@@ -507,6 +545,7 @@
         case 'chat-del':
           if (!message || message.from !== peerId) return;
           forget(message);
+          dropIncoming(message);
           message.deleted = true;
           message.text = '';
           message.att = null;
@@ -527,6 +566,7 @@
     }
 
     function peerLeft(peerId) {
+      recent.delete(peerId);
       for (const key of incoming.keys()) if (key.startsWith(`${peerId}:`)) incoming.delete(key);
     }
 
@@ -547,18 +587,23 @@
 
     // ---- voice notes -------------------------------------------------------------------
     let recorder = null;
+    let starting = false;
     async function toggleVoice() {
       const button = $('voiceBtn');
       if (recorder) {
         recorder.stop();
         return;
       }
+      if (starting) return; // a second click while the microphone prompt is open
       if (!canChat()) return toast('Chat is turned off for you in this room.', 'error');
       let stream;
+      starting = true;
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch {
         return toast('Microphone access was refused.', 'error');
+      } finally {
+        starting = false;
       }
       const type = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
       const chunks = [];
@@ -600,7 +645,7 @@
       } else if (e.key === 'Escape' && !$('replyBar').hidden) {
         cancelCompose();
       } else if (e.key === 'ArrowUp' && !input.value) {
-        const mine = Array.from(messages.values()).reverse().find((m) => m.from === 'me' && m.text && !m.att && !m.deleted);
+        const mine = Array.from(messages.values()).reverse().find((m) => m.from === SELF && m.text && !m.att && !m.deleted);
         if (mine) {
           e.preventDefault();
           startEdit(mine);
@@ -641,6 +686,7 @@
       messages.forEach(forget);
       messages.clear();
       incoming.clear();
+      recent.clear();
       container.replaceChildren();
     }
 
