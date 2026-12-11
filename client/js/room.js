@@ -75,6 +75,9 @@
   let localUserId = null;
   let webrtcManager = null;
   let cryptoKey = null;
+  let sessionToken = null; // lets a dropped signaling socket resume
+  let reconnectDelay = 500;
+  let leaving = false;
   const roomMembers = new Map(); // userId -> username (everyone the server says is in the room)
   const peerConnState = new Map(); // userId -> 'connecting' | 'connected' | 'disconnected'
   const folderBuckets = new Map(); // `${peerId}::${folderName}` -> { name, files: Map, el, countEl }
@@ -95,11 +98,14 @@
 
   function connect() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    socket = new WebSocket(`${protocol}//${window.location.host}`);
+    socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
     setConnectionStatus('connecting', 'Connecting…');
 
     socket.addEventListener('open', () => {
-      if (action === 'create') {
+      reconnectDelay = 500;
+      if (sessionToken) {
+        socket.send(JSON.stringify({ type: 'resume', roomCode, userId: localUserId, token: sessionToken }));
+      } else if (action === 'create') {
         socket.send(JSON.stringify({ type: 'create-room', username }));
       } else {
         socket.send(JSON.stringify({ type: 'join-room', roomCode: requestedCode, username }));
@@ -109,7 +115,11 @@
     socket.addEventListener('message', (event) => handleServerMessage(JSON.parse(event.data)));
 
     socket.addEventListener('close', () => {
-      setConnectionStatus('disconnected', 'Disconnected from server');
+      if (leaving) return;
+      // Hosts cut long-lived sockets; peer-to-peer links keep working meanwhile.
+      setConnectionStatus('connecting', 'Reconnecting…');
+      setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 2, 10000);
     });
 
     socket.addEventListener('error', () => {
@@ -123,6 +133,9 @@
       case 'room-joined': {
         roomCode = msg.roomCode;
         localUserId = msg.userId;
+        sessionToken = msg.token;
+        // A refresh should rejoin this room, not create a new one.
+        history.replaceState(null, '', `?action=join&code=${roomCode}&username=${encodeURIComponent(msg.username)}`);
         setConnectionStatus('connected', 'Connected');
         renderRoomCode(roomCode);
         renderQrCode(roomCode);
@@ -153,6 +166,24 @@
         break;
       }
 
+      case 'resumed': {
+        setConnectionStatus('connected', 'Connected');
+        if (webrtcManager) webrtcManager.socket = socket;
+        const present = new Set(msg.peers.map((p) => p.userId));
+        roomMembers.forEach((_, userId) => {
+          if (userId === localUserId || present.has(userId)) return;
+          roomMembers.delete(userId);
+          peerConnState.delete(userId);
+          webrtcManager.closePeer(userId);
+        });
+        msg.peers.forEach((p) => {
+          roomMembers.set(p.userId, p.username);
+          if (!webrtcManager.peers.has(p.userId)) webrtcManager.connectToPeer(p.userId, p.username, true);
+        });
+        renderUserList();
+        break;
+      }
+
       case 'peer-joined': {
         roomMembers.set(msg.userId, msg.username);
         peerConnState.set(msg.userId, 'connecting');
@@ -178,8 +209,12 @@
       }
 
       case 'error': {
+        if (msg.code === 'RESUME_FAILED') {
+          window.location.reload(); // rejoin from the code in the address bar
+          return;
+        }
         toast(msg.message || 'Something went wrong.', 'error');
-        if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'INVALID_CODE') {
+        if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'INVALID_CODE' || msg.code === 'RATE_LIMITED') {
           setTimeout(() => (window.location.href = 'index.html'), 1800);
         }
         break;
@@ -208,7 +243,10 @@
       renderUserList();
     });
 
+    webrtcManager.addEventListener('typing', (e) => showTyping(e.detail.username));
+
     webrtcManager.addEventListener('chat-message', (e) => {
+      hideTyping();
       window.DropLinkChat.renderMessage(el.chatMessages, {
         username: e.detail.username,
         text: e.detail.text,
@@ -246,13 +284,16 @@
     if (el.roomCode) el.roomCode.textContent = code;
   }
 
+  function inviteUrl(code) {
+    return `${window.location.origin}/room.html?action=join&code=${encodeURIComponent(code)}`;
+  }
+
   function renderQrCode(code) {
     if (!el.qr || typeof QRCode === 'undefined') return;
     el.qr.innerHTML = '';
-    const roomUrl = `${window.location.origin}/room.html?action=join&code=${encodeURIComponent(code)}`;
     // eslint-disable-next-line no-new
     new QRCode(el.qr, {
-      text: roomUrl,
+      text: inviteUrl(code),
       width: 176,
       height: 176,
       colorDark: '#0b0e1a',
@@ -269,6 +310,19 @@
         toast('Room code copied', 'success');
       } catch (err) {
         toast('Could not copy — copy it manually.', 'error');
+      }
+    });
+  }
+
+  const copyLinkBtn = document.getElementById('copyLinkBtn');
+  if (copyLinkBtn) {
+    copyLinkBtn.addEventListener('click', async () => {
+      if (!roomCode) return;
+      try {
+        await navigator.clipboard.writeText(inviteUrl(roomCode));
+        toast('Invite link copied', 'success');
+      } catch (err) {
+        toast('Could not copy — share the room code instead.', 'error');
       }
     });
   }
@@ -339,6 +393,34 @@
     });
   }
 
+  /** Recursively gather { file, path } from a FileSystemEntry. */
+  async function collectEntry(entry, prefix, out) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      out.push({ file, path: prefix ? path : null });
+      return;
+    }
+    const reader = entry.createReader();
+    // readEntries returns results in batches; keep reading until empty.
+    for (;;) {
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!batch.length) break;
+      for (const child of batch) await collectEntry(child, path, out);
+    }
+  }
+
+  function sendPathedFiles(items) {
+    if (!webrtcManager || webrtcManager.getConnectedCount() === 0) {
+      toast('No one is connected yet — share the room code first.', 'error');
+      return;
+    }
+    items.forEach(({ file, path }) => {
+      const transferId = webrtcManager.sendFileToAll(file, path);
+      ensureTransferRow(transferId, { name: path || file.name, size: file.size, direction: 'send' });
+    });
+  }
+
   if (el.fileInput) {
     el.fileInput.addEventListener('change', (e) => {
       sendFiles(e.target.files);
@@ -353,21 +435,51 @@
     });
   }
 
+  // Picker buttons sit inside the clickable drop zone: stop the bubble so the
+  // zone doesn't also open the file dialog.
+  [['pickFilesBtn', el.fileInput], ['pickFolderBtn', el.folderInput]].forEach(([id, input]) => {
+    document.getElementById(id).addEventListener('click', (e) => {
+      e.stopPropagation();
+      input.click();
+    });
+  });
+  [el.fileInput, el.folderInput].forEach((input) => input.addEventListener('click', (e) => e.stopPropagation()));
+
+  // A file dropped outside the zone must not make the browser navigate away
+  // (which would end the session), so the whole page accepts drops.
   if (el.dropZone) {
     ['dragenter', 'dragover'].forEach((evt) =>
-      el.dropZone.addEventListener(evt, (e) => {
+      document.addEventListener(evt, (e) => {
+        if (!e.dataTransfer || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         el.dropZone.classList.add('is-dragging');
       })
     );
-    ['dragleave', 'drop'].forEach((evt) =>
-      el.dropZone.addEventListener(evt, (e) => {
-        e.preventDefault();
-        el.dropZone.classList.remove('is-dragging');
-      })
-    );
-    el.dropZone.addEventListener('drop', (e) => {
-      if (e.dataTransfer && e.dataTransfer.files.length) sendFiles(e.dataTransfer.files);
+    document.addEventListener('dragleave', (e) => {
+      if (!e.relatedTarget) el.dropZone.classList.remove('is-dragging'); // left the window
+    });
+    document.addEventListener('drop', async (e) => {
+      el.dropZone.classList.remove('is-dragging');
+      const dt = e.dataTransfer;
+      if (!dt || !dt.types.includes('Files')) return;
+      e.preventDefault();
+      // Dropped folders show up in dt.files as empty, path-less entries, so
+      // walk the FileSystem entries instead. Entries must be grabbed
+      // synchronously: dt.items is cleared once this handler yields.
+      const entries = Array.from(dt.items || [])
+        .map((item) => (item.kind === 'file' && item.webkitGetAsEntry ? item.webkitGetAsEntry() : null))
+        .filter(Boolean);
+      if (!entries.some((entry) => entry.isDirectory)) {
+        if (dt.files.length) sendFiles(dt.files);
+        return;
+      }
+      try {
+        const collected = [];
+        for (const entry of entries) await collectEntry(entry, '', collected);
+        sendPathedFiles(collected);
+      } catch (err) {
+        toast('Could not read the dropped folder.', 'error');
+      }
     });
     el.dropZone.addEventListener('click', () => el.fileInput && el.fileInput.click());
   }
@@ -444,7 +556,68 @@
       <button type="button" class="btn btn--ghost btn--small">Download</button>
     `;
     item.querySelector('button').addEventListener('click', () => downloadBlob(blob, name));
+    if (/^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(blob.type)) {
+      const thumb = document.createElement('img');
+      thumb.className = 'received-item__thumb';
+      thumb.alt = '';
+      thumb.src = URL.createObjectURL(blob);
+      item.prepend(thumb);
+    }
     el.receivedList.prepend(item);
+    receivedFiles.push({ name, blob });
+    updateDownloadAll();
+  }
+
+  const receivedFiles = []; // { name, blob } in arrival order
+  const downloadAllBtn = document.getElementById('downloadAllBtn');
+
+  function updateDownloadAll() {
+    downloadAllBtn.hidden = receivedFiles.length < 2;
+  }
+
+  /** Keep every file in an archive even when names collide. */
+  function uniquePath(taken, path) {
+    if (!taken.has(path)) return path;
+    const dot = path.lastIndexOf('.');
+    const stem = dot > path.lastIndexOf('/') + 1 ? path.slice(0, dot) : path;
+    const ext = path.slice(stem.length);
+    let k = 1;
+    while (taken.has(`${stem}-${k}${ext}`)) k += 1;
+    return `${stem}-${k}${ext}`;
+  }
+
+  downloadAllBtn.addEventListener('click', async () => {
+    try {
+      await loadJsZip();
+    } catch (err) {
+      return toast('Zip library unavailable.', 'error');
+    }
+    const zip = new JSZip();
+    const taken = new Set();
+    receivedFiles.forEach(({ name, blob }) => {
+      const path = uniquePath(taken, name);
+      taken.add(path);
+      zip.file(path, blob);
+    });
+    downloadBlob(await zip.generateAsync({ type: 'blob' }), `droplink-${roomCode}.zip`);
+  });
+
+  let jsZipPromise = null;
+  function loadJsZip() {
+    if (!jsZipPromise) {
+      jsZipPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'vendor/jszip.min.js';
+        script.onload = resolve;
+        script.onerror = () => {
+          jsZipPromise = null; // allow a retry
+          script.remove();
+          reject(new Error('jszip failed to load'));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return jsZipPromise;
   }
 
   function addToFolderBucket({ peerId, folderPath, blob, name }) {
@@ -465,7 +638,11 @@
       const files = new Map();
       const countEl = item.querySelector('.folder-count');
       item.querySelector('button').addEventListener('click', async () => {
-        if (typeof JSZip === 'undefined') return toast('Zip library unavailable.', 'error');
+        try {
+          await loadJsZip();
+        } catch (err) {
+          return toast('Zip library unavailable.', 'error');
+        }
         const zip = new JSZip();
         const folder = zip.folder(topFolder);
         files.forEach((fileBlob, relPath) => folder.file(relPath, fileBlob));
@@ -500,12 +677,51 @@
       e.preventDefault();
       const text = el.chatInput.value.trim();
       if (!text || !webrtcManager) return;
+      if (webrtcManager.getConnectedCount() === 0) {
+        toast('No one is connected yet — your message was not sent.', 'error');
+        return;
+      }
+      el.chatInput.value = ''; // clear at once so typing feels instant
 
       const { timestamp } = await webrtcManager.sendChat(text);
       window.DropLinkChat.renderMessage(el.chatMessages, { username: `${username} (you)`, text, timestamp, isLocal: true });
-      el.chatInput.value = '';
     });
   }
+
+  const typingEl = document.getElementById('typingIndicator');
+  let typingTimer = null;
+  let lastTypingSent = 0;
+
+  function showTyping(name) {
+    typingEl.textContent = `${name} is typing…`;
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(hideTyping, 2500);
+  }
+
+  function hideTyping() {
+    typingEl.textContent = '';
+  }
+
+  el.chatInput.addEventListener('input', () => {
+    if (!webrtcManager || !el.chatInput.value || Date.now() - lastTypingSent < 1500) return;
+    lastTypingSent = Date.now();
+    webrtcManager.sendTyping();
+  });
+
+  // Paste a screenshot or copied file anywhere to send it. Text pastes are
+  // left alone so the chat box works as usual.
+  document.addEventListener('paste', (e) => {
+    const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+    if (!files.length) return;
+    e.preventDefault();
+    sendFiles(
+      files.map((file) =>
+        file.name === 'image.png'
+          ? new File([file], `pasted-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`, { type: file.type })
+          : file
+      )
+    );
+  });
 
   // ---- Leaving --------------------------------------------------------
   if (el.leaveBtn) {
@@ -515,6 +731,7 @@
   }
 
   window.addEventListener('beforeunload', () => {
+    leaving = true;
     try {
       if (socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: 'leave-room' }));

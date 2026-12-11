@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "",
+  "outputDirectory": "client",
+  "functions": { "api/server.js": { "maxDuration": 300 } },
+  "rewrites": [
+    { "source": "/ws", "destination": "/api/server" },
+    { "source": "/health", "destination": "/api/server" },
+    { "source": "/api/preview", "destination": "/api/server" },
+    { "source": "/room", "destination": "/room.html" }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "Referrer-Policy", "value": "no-referrer" }
+      ]
+    }
+  ]
+}

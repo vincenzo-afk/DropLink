@@ -20,7 +20,10 @@
  *   'file-complete'     { transferId, peerId, name, blob, folderPath, size }
  */
 
-const CHUNK_SIZE = 16 * 1024; // 16KB, safe across browsers/SCTP implementations
+// Wire message = chunk + 28 bytes (IV + GCM tag), kept within the 64KB
+// message size every current browser accepts.
+const CHUNK_SIZE = 64 * 1024 - 28;
+const READ_BATCH = 16; // chunks read from disk and encrypted together (~1MB)
 const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024; // pause sending above 4MB queued
 const PROGRESS_THROTTLE_MS = 150;
 
@@ -28,6 +31,22 @@ const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
+
+/** Strip directory parts and control chars from a peer-supplied file name. */
+function sanitizeFileName(name) {
+  const base = String(name || '').split(/[\\/]/).pop().replace(/[\x00-\x1f]/g, '').trim();
+  return base && base !== '.' && base !== '..' ? base.slice(0, 255) : 'file';
+}
+
+/** Normalize a peer-supplied relative path: no '..', no absolute paths. */
+function sanitizeRelativePath(path) {
+  if (typeof path !== 'string' || !path) return null;
+  const parts = path
+    .split(/[\\/]+/)
+    .map((p) => p.replace(/[\x00-\x1f]/g, '').trim())
+    .filter((p) => p && p !== '.' && p !== '..' && !/^[a-zA-Z]:$/.test(p));
+  return parts.length ? parts.join('/') : null;
+}
 
 class WebRTCManager extends EventTarget {
   constructor(socket, localUserId, localUsername, cryptoKey) {
@@ -72,7 +91,7 @@ class WebRTCManager extends EventTarget {
 
     pc.onconnectionstatechange = () => {
       this._emit('peer-status', { peerId, state: pc.connectionState });
-      if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
+      if (['failed', 'closed'].includes(pc.connectionState)) {
         this._teardownPeer(peerId);
       }
     };
@@ -101,6 +120,14 @@ class WebRTCManager extends EventTarget {
     let peer = this.peers.get(fromUserId);
 
     if (data.type === 'offer') {
+      // Both sides offered (possible after a signaling reconnect): start over
+      // as the answering side.
+      if (peer && !peer.connected && peer.pc.signalingState !== 'stable') {
+        peer.pc.onconnectionstatechange = null;
+        peer.pc.close();
+        this.peers.delete(fromUserId);
+        peer = null;
+      }
       if (!peer) peer = this.connectToPeer(fromUserId, fromUsername, false);
       await peer.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
       await this._flushPendingCandidates(peer);
@@ -167,6 +194,13 @@ class WebRTCManager extends EventTarget {
     return { timestamp };
   }
 
+  sendTyping() {
+    const envelope = JSON.stringify({ type: 'typing' });
+    for (const peer of this.peers.values()) {
+      if (peer.dc && peer.dc.readyState === 'open') peer.dc.send(envelope);
+    }
+  }
+
   // ---------------------------------------------------------------------
   // File transfer
   // ---------------------------------------------------------------------
@@ -218,17 +252,23 @@ class WebRTCManager extends EventTarget {
     const startTime = performance.now();
 
     while (offset < file.size) {
-      if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-        await this._waitForBufferedAmountLow(dc);
+      // One disk read per batch, then encrypt the batch in parallel.
+      const block = await file.slice(offset, offset + CHUNK_SIZE * READ_BATCH).arrayBuffer();
+      const pending = [];
+      for (let i = 0; i < block.byteLength; i += CHUNK_SIZE) {
+        const view = new Uint8Array(block, i, Math.min(CHUNK_SIZE, block.byteLength - i));
+        pending.push(window.DropLinkCrypto.encryptBuffer(this.cryptoKey, view));
       }
-      if (dc.readyState !== 'open') return; // peer vanished mid-transfer
 
-      const slice = file.slice(offset, offset + CHUNK_SIZE);
-      const rawChunk = await slice.arrayBuffer();
-      const encrypted = await window.DropLinkCrypto.encryptBuffer(this.cryptoKey, rawChunk);
-      dc.send(encrypted);
+      for (const encrypted of await Promise.all(pending)) {
+        if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+          await this._waitForBufferedAmountLow(dc);
+        }
+        if (dc.readyState !== 'open') return; // peer vanished mid-transfer
+        dc.send(encrypted);
+      }
 
-      offset += rawChunk.byteLength;
+      offset += block.byteLength;
 
       const now = performance.now();
       if (now - lastEmit > PROGRESS_THROTTLE_MS || offset === file.size) {
@@ -253,11 +293,14 @@ class WebRTCManager extends EventTarget {
   _waitForBufferedAmountLow(dc) {
     return new Promise((resolve) => {
       dc.bufferedAmountLowThreshold = 1 * 1024 * 1024;
-      const onLow = () => {
-        dc.removeEventListener('bufferedamountlow', onLow);
+      // Also resolve on close, or a vanished peer would stall the send queue.
+      const done = () => {
+        dc.removeEventListener('bufferedamountlow', done);
+        dc.removeEventListener('close', done);
         resolve();
       };
-      dc.addEventListener('bufferedamountlow', onLow);
+      dc.addEventListener('bufferedamountlow', done);
+      dc.addEventListener('close', done);
     });
   }
 
@@ -280,10 +323,25 @@ class WebRTCManager extends EventTarget {
       this._emit('peer-disconnected', { peerId });
     };
 
-    dc.onmessage = (event) => this._handleChannelMessage(peerId, event);
+    // Process messages strictly in arrival order. Decryption is async, so
+    // without this chain a 'file-complete' could be handled while the last
+    // chunks are still decrypting, producing a truncated/reordered file.
+    let inbox = Promise.resolve();
+    dc.onmessage = (event) => {
+      // Start decrypting as soon as a chunk arrives (many run in parallel);
+      // only the bookkeeping below is serialized.
+      let plain = null;
+      if (typeof event.data !== 'string') {
+        plain = window.DropLinkCrypto.decryptBuffer(this.cryptoKey, event.data);
+        plain.catch(() => {}); // reported by the chain below
+      }
+      inbox = inbox
+        .then(() => this._handleChannelMessage(peerId, event, plain))
+        .catch((err) => console.warn('DropLink: dropped a malformed message', err));
+    };
   }
 
-  async _handleChannelMessage(peerId, event) {
+  async _handleChannelMessage(peerId, event, plain) {
     const peer = this.peers.get(peerId);
     if (!peer) return;
 
@@ -303,8 +361,7 @@ class WebRTCManager extends EventTarget {
     const transfer = peer.incomingTransfers.get(transferId);
     if (!transfer) return;
 
-    const rawBuffer = event.data instanceof Blob ? await event.data.arrayBuffer() : event.data;
-    const decrypted = await window.DropLinkCrypto.decryptBuffer(this.cryptoKey, rawBuffer);
+    const decrypted = await plain;
 
     transfer.chunks.push(decrypted);
     transfer.bytesReceived += decrypted.byteLength;
@@ -327,6 +384,9 @@ class WebRTCManager extends EventTarget {
   async _handleControlMessage(peerId, peer, msg) {
     switch (msg.type) {
       case 'file-meta': {
+        msg.name = sanitizeFileName(msg.name);
+        msg.folderPath = sanitizeRelativePath(msg.folderPath);
+        msg.size = Number.isFinite(msg.size) && msg.size >= 0 ? msg.size : 0;
         peer.activeIncomingTransfer = msg.transferId;
         peer.incomingTransfers.set(msg.transferId, {
           name: msg.name,
@@ -364,11 +424,16 @@ class WebRTCManager extends EventTarget {
         if (peer.activeIncomingTransfer === msg.transferId) peer.activeIncomingTransfer = null;
         break;
       }
+      case 'typing':
+        this._emit('typing', { peerId, username: peer.username });
+        break;
       case 'chat': {
         const text = await window.DropLinkCrypto.decryptText(this.cryptoKey, msg.cipher);
         this._emit('chat-message', {
           peerId,
-          username: msg.username,
+          // Use the name the signaling server announced for this peer, not
+          // one the peer self-declares per message (prevents impersonation).
+          username: peer.username,
           text,
           timestamp: msg.timestamp,
         });

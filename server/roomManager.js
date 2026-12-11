@@ -40,17 +40,19 @@ function createRoom(username) {
   const code = generateRoomCode();
   const userId = generateUserId();
   const now = Date.now();
+  const token = crypto.randomUUID();
+  const conn = crypto.randomUUID();
 
   const room = {
     code,
-    users: new Map([[userId, { username, joinedAt: now }]]),
+    users: new Map([[userId, { username, token, conn, joinedAt: now }]]),
     createdAt: now,
     lastActivity: now,
     emptySince: null,
   };
 
   rooms.set(code, room);
-  return { roomCode: code, userId };
+  return { roomCode: code, userId, token, conn };
 }
 
 function joinRoom(roomCode, username) {
@@ -62,16 +64,30 @@ function joinRoom(roomCode, username) {
   const userId = generateUserId();
   const peers = getPeerList(roomCode);
 
-  room.users.set(userId, { username, joinedAt: Date.now() });
+  const token = crypto.randomUUID();
+  const conn = crypto.randomUUID();
+  room.users.set(userId, { username, token, conn, joinedAt: Date.now() });
   room.lastActivity = Date.now();
   room.emptySince = null;
 
-  return { userId, peers };
+  return { userId, token, conn, peers };
 }
 
-function leaveRoom(roomCode, userId) {
+/** Re-attach a member whose socket dropped. Needs the secret token. */
+function resume(roomCode, userId, token) {
   const room = rooms.get(roomCode);
-  if (!room) return;
+  const user = room && room.users.get(userId);
+  if (!user || user.token !== token) return null;
+  user.conn = crypto.randomUUID();
+  room.lastActivity = Date.now();
+  return { username: user.username, conn: user.conn, peers: getPeerList(roomCode, userId) };
+}
+
+/** With `conn`, only removes the member if they haven't reconnected since. */
+function leaveRoom(roomCode, userId, conn) {
+  const room = rooms.get(roomCode);
+  const user = room && room.users.get(userId);
+  if (!user || (conn && user.conn !== conn)) return false;
 
   room.users.delete(userId);
   room.lastActivity = Date.now();
@@ -79,6 +95,7 @@ function leaveRoom(roomCode, userId) {
   if (room.users.size === 0) {
     room.emptySince = Date.now();
   }
+  return true;
 }
 
 function touchRoom(roomCode) {
@@ -130,7 +147,10 @@ function startCleanupSweep() {
     for (const [code, room] of rooms.entries()) {
       const isEmpty = room.users.size === 0;
       const emptyTooLong = isEmpty && room.emptySince && now - room.emptySince > EMPTY_ROOM_GRACE_MS;
-      const staleTooLong = now - room.lastActivity > INACTIVITY_LIMIT_MS;
+      // Rooms with members are never evicted: their sockets are kept honest
+      // by the signaling heartbeat, and P2P activity (chat, transfers) never
+      // reaches the server, so lastActivity can't measure it.
+      const staleTooLong = isEmpty && now - room.lastActivity > INACTIVITY_LIMIT_MS;
 
       if (emptyTooLong || staleTooLong) {
         rooms.delete(code);
@@ -140,6 +160,8 @@ function startCleanupSweep() {
 }
 
 module.exports = {
+  generateRoomCode,
+  resume,
   createRoom,
   joinRoom,
   leaveRoom,

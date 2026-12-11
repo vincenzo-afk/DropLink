@@ -6,6 +6,11 @@
   <title>Room — DropLink</title>
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="icon" type="image/x-icon" href="assets/favicon.ico" />
+  <meta name="theme-color" content="#0F1011" />
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('droplink:theme')||'dark'}catch(e){}</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&display=swap" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="css/style.css" />
 </head>
 <body>
@@ -30,86 +35,82 @@
     </div>
   </nav>
 
-  <div class="room-shell">
-    <!-- Sidebar: room info -->
-    <aside class="panel glass">
-      <div>
-        <div class="panel__title">Room code</div>
+  <main class="room-shell">
+    <h1 class="visually-hidden">DropLink room</h1>
+
+    <aside class="panel card sidebar">
+      <div class="sidebar__section">
+        <h2 class="panel__title">Room code</h2>
         <div class="room-code-display">
           <span id="roomCodeValue" class="room-code-display__value">DL-…</span>
           <div class="room-code-display__actions">
-            <button id="copyCodeBtn" class="btn btn--ghost btn--small" type="button">Copy code</button>
+            <button id="copyCodeBtn" class="btn btn--secondary btn--small" type="button">Copy code</button>
+            <button id="copyLinkBtn" class="btn btn--secondary btn--small" type="button">Copy link</button>
           </div>
         </div>
+        <div class="status-line" role="status">
+          <span id="statusDot" class="status-dot status-dot--connecting"></span>
+          <span id="statusText">Connecting…</span>
+        </div>
+      </div>
+
+      <div class="sidebar__section">
+        <h2 class="panel__title">In this room <span id="userCount" class="count">0</span></h2>
+        <ul id="userList" class="user-list"></ul>
       </div>
 
       <div class="qr-wrap">
         <div id="qrCode"></div>
         <button id="qrDownloadBtn" class="btn btn--ghost btn--small" type="button">Download QR</button>
       </div>
-
-      <div class="status-line">
-        <span id="statusDot" class="status-dot status-dot--connecting"></span>
-        <span id="statusText">Connecting…</span>
-      </div>
-
-      <div>
-        <div class="panel__title">In this room (<span id="userCount">0</span>)</div>
-        <ul id="userList" class="user-list"></ul>
-      </div>
     </aside>
 
-    <!-- Main: transfer -->
     <section class="main-column">
-      <div class="panel glass">
-        <div id="dropZone" class="drop-zone">
-          <span class="drop-zone__icon">⇪</span>
-          <strong>Drag &amp; drop files here</strong>
-          <span class="empty-hint">or use a button below — sent directly, never stored</span>
-          <div class="drop-zone__actions">
-            <button type="button" class="btn btn--secondary btn--small" onclick="event.stopPropagation()" id="pickFilesBtn">Choose files</button>
-            <button type="button" class="btn btn--secondary btn--small" onclick="event.stopPropagation()" id="pickFolderBtn">Choose folder</button>
-          </div>
-          <input type="file" id="fileInput" multiple hidden />
-          <input type="file" id="folderInput" webkitdirectory directory multiple hidden />
+      <div id="dropZone" class="drop-zone">
+        <span class="drop-zone__icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7 9l5-5 5 5M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></svg>
+        </span>
+        <strong>Drop files or folders anywhere, or paste</strong>
+        <span class="drop-zone__hint">Sent directly to everyone in the room, never stored</span>
+        <div class="drop-zone__actions">
+          <button type="button" class="btn btn--primary btn--small" id="pickFilesBtn">Choose files</button>
+          <button type="button" class="btn btn--secondary btn--small" id="pickFolderBtn">Choose folder</button>
         </div>
+        <input type="file" id="fileInput" multiple hidden />
+        <input type="file" id="folderInput" webkitdirectory directory multiple hidden />
       </div>
 
-      <div class="panel glass">
-        <div class="panel__title">Transfers</div>
+      <div class="panel card">
+        <h2 class="panel__title">Transfers</h2>
         <div id="transferList" class="transfer-list"></div>
       </div>
 
-      <div class="panel glass">
-        <div class="panel__title">Received</div>
-        <div id="receivedList" class="received-list"></div>
+      <div class="panel card">
+        <div class="panel__header">
+          <h2 class="panel__title">Received</h2>
+          <button id="downloadAllBtn" class="btn btn--ghost btn--small" type="button" hidden>Download all</button>
+        </div>
+        <div id="receivedList" class="received-list" aria-live="polite"></div>
       </div>
     </section>
 
-    <!-- Chat -->
-    <section class="panel glass chat-panel">
-      <div class="panel__title">Chat</div>
-      <div id="chatMessages" class="chat-messages"></div>
+    <section class="panel card chat-panel">
+      <h2 class="panel__title">Chat</h2>
+      <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+      <div id="typingIndicator" class="typing-indicator" aria-live="polite"></div>
       <form id="chatForm" class="chat-form">
-        <input id="chatInput" type="text" placeholder="Message this room…" autocomplete="off" maxlength="1000" />
-        <button class="btn btn--primary btn--small" type="submit">Send</button>
+        <input id="chatInput" class="input" type="text" aria-label="Message" placeholder="Message this room…" autocomplete="off" maxlength="1000" />
+        <button class="btn btn--primary" type="submit">Send</button>
       </form>
     </section>
-  </div>
+  </main>
 
   <div id="toastHost" class="toast-host"></div>
 
-  <script>
-    document.getElementById('pickFilesBtn').addEventListener('click', () => document.getElementById('fileInput').click());
-    document.getElementById('pickFolderBtn').addEventListener('click', () => document.getElementById('folderInput').click());
-  </script>
-
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-
-  <script src="js/crypto.js"></script>
-  <script src="js/webrtc.js"></script>
-  <script src="js/chat.js"></script>
-  <script src="js/room.js"></script>
+  <script defer src="vendor/qrcode.min.js"></script>
+  <script defer src="js/crypto.js"></script>
+  <script defer src="js/webrtc.js"></script>
+  <script defer src="js/chat.js"></script>
+  <script defer src="js/room.js"></script>
 </body>
 </html>

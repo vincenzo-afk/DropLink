@@ -6,7 +6,9 @@
   "private": true,
   "scripts": {
     "start": "node server/server.js",
-    "dev": "nodemon server/server.js"
+    "dev": "nodemon server/server.js",
+    "test": "node --test test/integration.test.js",
+    "test:e2e": "node --test --test-concurrency=1 test/e2e.browser.test.js"
   },
   "keywords": [
     "webrtc",
@@ -21,10 +23,14 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
+    "compression": "^1.8.2",
     "express": "^4.19.2",
+    "ioredis": "^6.1.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "nodemon": "^3.1.4"
+    "ioredis-mock": "^9.0.0",
+    "nodemon": "^3.1.4",
+    "playwright-core": "^1.66.0"
   }
 }

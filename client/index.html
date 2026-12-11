@@ -7,6 +7,11 @@
   <meta name="description" content="Zero-storage, peer-to-peer file, folder, link and chat sharing. Nothing ever touches a server." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="icon" type="image/x-icon" href="assets/favicon.ico" />
+  <meta name="theme-color" content="#0F1011" />
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('droplink:theme')||'dark'}catch(e){}</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&display=swap" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="css/style.css" />
 </head>
 <body>
@@ -32,31 +37,31 @@
 
   <main class="hero">
     <span class="hero__eyebrow"><span class="hero__eyebrow-dot"></span>Zero storage · Zero accounts</span>
-    <h1>Share Anything.<br /><span class="gradient-text">Anywhere. Instantly.</span></h1>
-    <p class="hero__subtitle">Zero storage. Peer-to-peer. Private. Files, folders, links and chat move directly between browsers over an encrypted WebRTC connection — DropLink's server never sees a single byte of your data.</p>
+    <h1>Share anything.<br /><span>Anywhere. Instantly.</span></h1>
+    <p class="hero__subtitle">Files, folders, links and chat move directly between browsers over an encrypted WebRTC connection. The server only makes the introduction and never sees your data.</p>
+
+    <form id="startForm" class="start-card card">
+      <label for="usernameInput">Display name
+        <input id="usernameInput" class="input" type="text" maxlength="32" placeholder="Pick a display name (optional)" autocomplete="nickname" />
+      </label>
+      <div class="start-card__actions">
+        <button id="createRoomBtn" class="btn btn--primary btn--large" type="submit">Create room</button>
+        <button id="joinRoomBtn" class="btn btn--secondary btn--large" type="button">Join room</button>
+      </div>
+    </form>
 
     <div class="signal-diagram" aria-hidden="true">
-      <div class="signal-node signal-node--left"><span></span></div>
+      <div class="signal-node"><span></span></div>
       <div class="signal-path"></div>
-      <div class="signal-node signal-node--right"><span></span></div>
+      <div class="signal-node"><span></span></div>
     </div>
 
-    <div class="hero__username">
-      <label for="usernameInput" class="visually-hidden">Display name</label>
-      <input id="usernameInput" type="text" maxlength="32" placeholder="Pick a display name" />
-    </div>
-
-    <div class="hero__actions">
-      <button id="createRoomBtn" class="btn btn--primary" type="button">Create Room</button>
-      <button id="joinRoomBtn" class="btn btn--secondary" type="button">Join Room</button>
-    </div>
-
-    <div class="feature-strip">
-      <span class="feature-chip glass">End-to-end encrypted</span>
-      <span class="feature-chip glass">Files &amp; folders</span>
-      <span class="feature-chip glass">Live chat</span>
-      <span class="feature-chip glass">No sign-up</span>
-    </div>
+    <ul class="feature-strip">
+      <li>End-to-end encrypted</li>
+      <li>Files &amp; folders</li>
+      <li>Live chat</li>
+      <li>No sign-up</li>
+    </ul>
   </main>
 
   <footer class="site-footer">DropLink — nothing you send is ever stored on a server.</footer>
@@ -64,22 +69,20 @@
   <div id="toastHost" class="toast-host" aria-live="polite"></div>
 
   <div id="joinModal" class="modal-overlay">
-    <div class="modal glass">
+    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="joinTitle">
       <div class="modal__header">
-        <h3>Join a room</h3>
+        <h3 id="joinTitle">Join a room</h3>
         <button id="joinModalClose" class="icon-btn" type="button" aria-label="Close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
       <form id="joinRoomForm">
-        <input id="joinCodeInput" type="text" placeholder="DL-82X91" maxlength="8" autocomplete="off" />
-        <span id="joinError" class="form-error"></span>
-        <button class="btn btn--primary btn--block" type="submit" style="margin-top: 14px;">Join Room</button>
+        <input id="joinCodeInput" class="input input--code" aria-label="Room code" type="text" placeholder="DL-82X91" maxlength="8" autocomplete="off" />
+        <span id="joinError" class="form-error" role="alert"></span>
+        <button class="btn btn--primary btn--block" type="submit">Join room</button>
       </form>
     </div>
   </div>
-
-  <style>.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);}</style>
 
   <script src="js/app.js"></script>
 </body>

@@ -59,9 +59,11 @@
     const usernameInput = document.getElementById('usernameInput');
     if (usernameInput) usernameInput.value = getStoredUsername();
 
-    const createBtn = document.getElementById('createRoomBtn');
-    if (createBtn) {
-      createBtn.addEventListener('click', () => {
+    // A form submit, so Enter in the name field creates a room too.
+    const startForm = document.getElementById('startForm');
+    if (startForm) {
+      startForm.addEventListener('submit', (e) => {
+        e.preventDefault();
         const username = resolveUsername(usernameInput);
         window.location.href = `room.html?action=create&username=${encodeURIComponent(username)}`;
       });

@@ -14,7 +14,10 @@
 - ⏳ **Ephemeral Rooms** — Rooms exist only in memory and expire automatically after inactivity.
 - 🚫 **No Accounts, No Tracking** — Join with a simple room code or QR scan; no personal data required.
 - 📁 **Folder Sharing** — Supports directory sharing with automatic client-side ZIP reconstruction.
-- 🌓 **Adaptive UI** — Fully responsive glassmorphism interface with dark and light mode support.
+- 📋 **Paste to Send** — Paste a screenshot or copied file to share it instantly.
+- 🖼️ **Previews & Download All** — Image thumbnails, one-click ZIP of everything received, typing indicator.
+- 🔁 **Resilient** — Signaling reconnects automatically without interrupting transfers; refreshing keeps you in the room.
+- 🌓 **Adaptive UI** — Fully responsive, minimal interface with dark and light mode support.
 
 ---
 
@@ -36,17 +39,18 @@ graph LR
 ```
 
 - **Signaling Server** (`server/`): A lightweight Express + WebSocket (`ws`) service that manages room codes and relays WebRTC handshake signals (SDP/ICE).
-- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (16KB) and encrypted using the Web Crypto API.
+- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (64KB) and encrypted using the Web Crypto API.
 
 ---
 
 ## 🛠️ Tech Stack
 
-- **Frontend**: Vanilla JavaScript, HTML5, CSS3 (Glassmorphism, CSS Variables)
+- **Frontend**: Vanilla JavaScript, HTML5, CSS3 (CSS Variables)
 - **Backend**: Node.js, Express.js
 - **Signaling**: WebSocket (`ws`)
 - **Transport**: WebRTC `RTCDataChannel`
 - **Security**: Web Crypto API (AES-256-GCM, PBKDF2)
+- **Hosting**: Vercel (static client + one Node function), optional Redis
 - **Utilities**: [qrcodejs](https://github.com/davidshimjs/qrcodejs), [JSZip](https://stuk.github.io/jszip/)
 
 ---
@@ -86,6 +90,12 @@ npm run dev
 
 The application will be available at `http://localhost:3000`. To test P2P functionality, open the URL in two different browser tabs or devices.
 
+### Running Tests
+```bash
+npm test          # server, signaling, security and crypto tests
+npm run test:e2e  # real two/three-browser WebRTC tests (needs local Chrome or Edge; override with CHROME_PATH)
+```
+
 ### Environment Variables
 - `PORT`: Override the default port (3000).
   ```bash
@@ -94,11 +104,22 @@ The application will be available at `http://localhost:3000`. To test P2P functi
 
 ---
 
+## ☁️ Deploying to Vercel
+
+Import the repository in Vercel (or run `vercel --prod`). [vercel.json](vercel.json) serves `client/` as static files and runs signaling as a Node function.
+
+**Connect a Redis store for production** (Vercel Marketplace → Upstash for Redis, free plan). Vercel can run several instances that do not share memory, so without Redis two people may occasionally fail to find the same room. DropLink uses Redis automatically when `REDIS_URL` or `KV_URL` is set. It holds only room codes, display names and handshake messages, which expire on their own; `/health` reports `sharedStore: true` when active.
+
+---
+
 ## 🔒 Security Model
 
+0. **Rate Limits**: Wrong room codes and link-preview requests are limited per client.
 1. **Key Derivation**: A shared AES-256-GCM key is derived via PBKDF2 from the unique room code.
 2. **Data Privacy**: The signaling server only tracks active WebSocket connections in an in-memory `Map`. It never receives file chunks or chat content.
-3. **Room Expiry**: Rooms are purged from memory after 2 minutes of being empty or 30 minutes of total inactivity.
+3. **Room Expiry**: Empty rooms are purged from memory after 2 minutes (a grace period for page refreshes). Rooms that still have connected members are never purged; dead connections are dropped by a 30-second heartbeat.
+4. **Hardening**: Signaling frames are capped at 64 KB, malformed messages are rejected without affecting other users, and the link-preview endpoint refuses loopback, private-network and cloud-metadata addresses (SSRF protection).
+5. **Trust note**: The room key is derived from the room code, so anyone who knows the code, including the signaling server that issued it, could derive the key. Share codes only with people you intend to invite.
 
 ---
 
@@ -108,7 +129,7 @@ The application will be available at `http://localhost:3000`. To test P2P functi
 DropLink/
 ├── client/
 │   ├── assets/        # Visual assets (logo, favicon)
-│   ├── css/           # Styling (glassmorphism system)
+│   ├── css/           # Styling (design tokens)
 │   ├── js/            # Core logic (WebRTC, Crypto, Chat)
 │   ├── index.html     # Landing page
 │   └── room.html      # Room interface
