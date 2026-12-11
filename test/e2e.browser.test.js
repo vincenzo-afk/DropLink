@@ -555,6 +555,76 @@ test('chat attachments: images, files and voice messages', async () => {
   await closeAll([a, b]);
 });
 
+test('a modified client cannot flood chat, overfill memory or disguise attachments', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  // Take hold of Ann's connection manager, as a modified client would.
+  await a.evaluate(() => {
+    const proto = window.DropLinkWebRTC.WebRTCManager.prototype;
+    const original = proto.broadcast;
+    proto.broadcast = function (...args) {
+      window.__manager = this;
+      return original.apply(this, args);
+    };
+  });
+  await say(a, 'hello');
+  await bubble(b, 'Ann').first().waitFor();
+  await a.evaluate(async () => {
+    const m = window.__manager;
+    const att = (i, extra = {}) => ({ aid: `a${i}`, name: `big${i}.bin`, mime: 'application/octet-stream', size: 16 * 1024 * 1024, kind: 'file', ...extra });
+    // HTML posing as a voice message.
+    const html = btoa('<h1>phish</h1>');
+    await m.broadcast({ type: 'chat-msg', id: 'fake-voice', text: '', ts: Date.now(), att: { aid: 'v', name: 'v.html', mime: 'text/html', size: atob(html).length, kind: 'voice' } });
+    await m.broadcast({ type: 'chat-part', aid: 'v', seq: 0, data: html });
+    // Five 16 MB attachments at once: only three may be buffered.
+    for (let i = 0; i < 5; i++) await m.broadcast({ type: 'chat-msg', id: `att${i}`, text: '', ts: Date.now(), att: att(i) });
+  });
+  await b.locator('.chat-attachment__pending', { hasText: 'was not received' }).nth(1).waitFor();
+  assert.strictEqual(await b.locator('.chat-attachment__pending', { hasText: 'was not received' }).count(), 2);
+  assert.strictEqual(await b.locator('.chat-attachment__pending', { hasText: 'Receiving' }).count(), 3);
+  // Disguised HTML is shown as a plain file and saved as bytes, never played or rendered.
+  const disguised = b.locator('.chat-attachment--file', { hasText: 'v.html' });
+  await disguised.locator('.chat-attachment__save').waitFor();
+  assert.strictEqual(await b.locator('.chat-attachment--voice').count(), 0);
+  assert.strictEqual((await download(b, disguised.locator('.chat-attachment__save'))).buf.toString(), '<h1>phish</h1>');
+
+  // A burst of 200 messages: the excess is dropped.
+  await a.evaluate(async () => {
+    for (let i = 0; i < 200; i++) window.__manager.broadcast({ type: 'chat-msg', id: `spam${i}`, text: `spam ${i}`, ts: Date.now() });
+  });
+  await b.waitForTimeout(1500);
+  const shown = await b.locator('.chat-bubble--remote', { hasText: 'spam' }).count();
+  assert.ok(shown > 0 && shown <= 60, `rate limit applied (${shown} shown)`);
+  await closeAll([a, b]);
+});
+
+test('nobody can push call audio or a screen to someone who has not joined', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  await a.evaluate(() => {
+    const proto = window.DropLinkWebRTC.WebRTCManager.prototype;
+    const original = proto.broadcast;
+    proto.broadcast = function (...args) {
+      window.__manager = this;
+      return original.apply(this, args);
+    };
+  });
+  await say(a, 'hi');
+  await bubble(b, 'Ann').waitFor();
+  // A modified client sends a media offer with a microphone track, without any call.
+  await a.evaluate(async () => {
+    const m = window.__manager;
+    const [ben] = m.peers.keys();
+    const pc = new RTCPeerConnection();
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mic.getTracks().forEach((t) => pc.addTrack(t, mic));
+    await pc.setLocalDescription();
+    await m.send(ben, { type: 'call-sdp', description: pc.localDescription.toJSON() });
+  });
+  await b.waitForTimeout(2000);
+  assert.strictEqual(await b.locator('#callAudio audio').count(), 0, 'no audio element was created');
+  assert.strictEqual(await b.locator('#stage').isHidden(), true);
+  await closeAll([a, b]);
+});
+
 // ---- Calls ------------------------------------------------------------------------
 test('audio call, mute and screen sharing', async () => {
   const { people: [a, b] } = await room(['Ann', 'Ben']);
@@ -578,7 +648,8 @@ test('audio call, mute and screen sharing', async () => {
     await a.click('#shareBtn');
     await a.locator('#shareBtn', { hasText: 'Stop sharing' }).waitFor();
     await b.locator('#stage .stage-tile', { hasText: "Ann's screen" }).waitFor({ timeout: 20000 });
-    await b.waitForFunction(() => document.querySelector('#stage video')?.videoWidth > 0, null, { timeout: 20000 });
+    // A live video track arrives. (Frames depend on the real desktop being captured, which may be idle.)
+    await b.waitForFunction(() => document.querySelector('#stage video')?.srcObject?.getVideoTracks()[0]?.readyState === 'live', null, { timeout: 20000 });
     await a.click('#shareBtn');
     await b.locator('#stage').waitFor({ state: 'hidden' });
   }
