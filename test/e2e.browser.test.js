@@ -78,7 +78,7 @@ async function download(page, locator) {
 /** The invitation currently shown as a QR code to the owner. */
 async function invitation(owner, previous) {
   await owner.waitForFunction((p) => {
-    const url = document.getElementById('qrCode').dataset.invite;
+    const url = document.getElementById('qrCode')?.dataset.invite;
     return url && url !== p;
   }, previous || null);
   return owner.getAttribute('#qrCode', 'data-invite');
@@ -225,6 +225,8 @@ test('typing indicator, paste to send, image preview and download all', async ()
 
 test('signaling reconnects without dropping the peer-to-peer link', async () => {
   await bob.evaluate(() => window.__sockets.at(-1).close());
+  // Closing takes longer across the internet: wait for the replacement socket.
+  await bob.waitForFunction(() => window.__sockets.length === 2 && window.__sockets[1].readyState === 1, null, { timeout: 30000 });
   await bob.locator('#statusText', { hasText: /^Connected$/ }).waitFor();
   await bob.waitForTimeout(2200); // past the resume grace period
   assert.strictEqual(await alice.textContent('#userCount'), '2');
