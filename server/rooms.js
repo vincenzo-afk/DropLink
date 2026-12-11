@@ -91,4 +91,70 @@ Object.assign(RoomService.prototype, {
   },
 });
 
+// ---- Joining, resuming and leaving ------------------------------------------
+Object.assign(RoomService.prototype, {
+  join(code, ticket, intro) {
+    return this.update(code, (room) => {
+      const id = hash(ticket);
+      const invite = room.invites[id];
+      if (!invite || invite.expiresAt <= Date.now()) return { error: 'INVITE_INVALID' };
+      if (room.locked) return { error: 'ROOM_LOCKED' };
+      if (invite.once) delete room.invites[id];
+
+      const userId = crypto.randomUUID();
+      const member = newMember();
+      const base = { userId, token: member.token, conn: member.conn, owner: room.owner };
+      if (room.approval) {
+        room.pending[userId] = { ...member, intro: typeof intro === 'string' ? intro.slice(0, 600) : '' };
+        return { ...base, pending: true };
+      }
+      const peers = peersOf(room, userId);
+      room.members[userId] = member;
+      return { ...base, peers, policy: policyOf(room) };
+    });
+  },
+
+  resume(code, userId, token) {
+    return this.update(code, (room) => {
+      const member = room.members[userId] || room.pending[userId];
+      if (!member || member.token !== token) return { error: 'RESUME_FAILED' };
+      member.conn = crypto.randomUUID();
+      member.seen = Date.now();
+      const pending = Boolean(room.pending[userId]);
+      return {
+        conn: member.conn,
+        pending,
+        owner: room.owner,
+        policy: policyOf(room),
+        peers: pending ? [] : peersOf(room, userId),
+        requests: room.owner === userId
+          ? Object.entries(room.pending).map(([id, p]) => ({ userId: id, intro: p.intro }))
+          : [],
+      };
+    });
+  },
+
+  /** With `conn`, does nothing if the member has reconnected since. */
+  leave(code, userId, conn) {
+    return this.update(code, (room) => {
+      const member = room.members[userId] || room.pending[userId];
+      if (!member || (conn && member.conn !== conn)) return { removed: false };
+      const wasPending = Boolean(room.pending[userId]);
+      const previousOwner = room.owner;
+      delete room.members[userId];
+      delete room.pending[userId];
+      this.prune(room);
+      return { removed: true, wasPending, owner: room.owner, ownerChanged: room.owner !== previousOwner };
+    });
+  },
+
+  touch(code, userId) {
+    return this.update(code, (room) => {
+      const member = room.members[userId] || room.pending[userId];
+      if (member) member.seen = Date.now();
+      return { isMember: Boolean(room.members[userId]) };
+    });
+  },
+});
+
 module.exports = { RoomService, generateRoomCode };
