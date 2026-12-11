@@ -60,7 +60,8 @@ test('create, invite, join, signal and leave without any names on the server', a
   const { ws, reply } = await join(room, ticket);
   assert.strictEqual(reply.type, 'room-joined');
   assert.deepStrictEqual(reply.peers, [room.userId]);
-  assert.deepStrictEqual(await owner.next(), { type: 'peer-joined', userId: reply.userId });
+  const joined = await owner.next();
+  assert.deepStrictEqual([joined.type, joined.userId, joined.member.perms.send], ['peer-joined', reply.userId, true]);
   ws.sendJ({ type: 'signal', target: room.userId, data: { sdp: 'offer' } });
   assert.strictEqual((await owner.next()).data.sdp, 'offer');
   ws.sendJ({ type: 'leave-room' });
@@ -135,6 +136,17 @@ test('two server instances sharing Redis can pair users', async () => {
   owner.close(); one.srv.close(); two.srv.close();
 });
 
+test('kick tells the target and the others', async () => {
+  const { owner, room, ticket } = await hostRoom();
+  const { ws, reply } = await join(room, ticket);
+  await owner.next();
+  owner.sendJ({ type: 'kick', userId: reply.userId, block: true });
+  assert.strictEqual((await ws.next()).type, 'kicked');
+  assert.deepStrictEqual(await owner.next(), { type: 'peer-left', userId: reply.userId, kicked: true });
+  assert.strictEqual((await join(room, ticket)).reply.code, 'INVITE_INVALID');
+  owner.close(); ws.close();
+});
+
 test('failed joins are rate limited', async () => {
   const c = await client();
   let last;
@@ -176,7 +188,8 @@ test('security headers are set', async () => {
 
 test('peer-supplied file names/paths are sanitized', () => {
   const ctx = { window: {}, EventTarget, console };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../client/js/webrtc.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../client/js/transfer.js'), 'utf8'), ctx);
+  Object.assign(ctx, ctx.window.DropLinkTransfer);
   assert.strictEqual(ctx.sanitizeRelativePath('../../etc/passwd'), 'etc/passwd');
   assert.strictEqual(ctx.sanitizeRelativePath('folder/./sub/../x.txt'), 'folder/sub/x.txt');
   assert.strictEqual(ctx.sanitizeRelativePath('C:\\Windows\\x.dll'), 'Windows/x.dll');

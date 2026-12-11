@@ -33,6 +33,7 @@ async function newPage(name) {
   page.on('dialog', (d) => d.accept());
   await page.addInitScript((name) => {
     if (name) localStorage.setItem('droplink:username', name);
+    if (!localStorage.getItem('droplink:autoAccept')) localStorage.setItem('droplink:autoAccept', '1');
     // Record signaling sockets and everything sent to the server.
     window.__sockets = [];
     window.__sent = [];
@@ -143,7 +144,7 @@ test('file transfer is byte-identical (several sizes)', async () => {
     const buf = crypto.randomBytes(size);
     const name = `f${size}.bin`;
     await alice.setInputFiles('#fileInput', { name, mimeType: 'application/octet-stream', buffer: buf });
-    const btn = bob.locator('.received-item', { hasText: name }).locator('button');
+    const btn = bob.locator('.received-item', { hasText: name }).locator('.download-btn');
     await btn.waitFor({ timeout: 30000 });
     const got = await download(bob, btn);
     assert.strictEqual(got.name, name);
@@ -160,7 +161,7 @@ test('folder transfer is reconstructed into a ZIP', async () => {
   await bob.setInputFiles('#folderInput', dir);
   const folderItem = alice.locator('.received-item--folder', { hasText: 'myfolder' });
   await folderItem.locator('.folder-count', { hasText: '2 files' }).waitFor({ timeout: 20000 });
-  const got = await download(alice, folderItem.locator('button'));
+  const got = await download(alice, folderItem.locator('.zip-btn'));
   assert.strictEqual(got.name, 'myfolder.zip');
   assert.strictEqual(got.buf.subarray(0, 2).toString(), 'PK');
   const s = got.buf.toString('latin1');
@@ -193,7 +194,7 @@ test('three-peer mesh: everyone connects and a file reaches all peers', async ()
   const buf = crypto.randomBytes(512 * 1024);
   await carol.setInputFiles('#fileInput', { name: 'mesh.bin', mimeType: 'application/octet-stream', buffer: buf });
   for (const p of [alice, bob]) {
-    const btn = p.locator('.received-item', { hasText: 'mesh.bin' }).locator('button');
+    const btn = p.locator('.received-item', { hasText: 'mesh.bin' }).locator('.download-btn');
     await btn.waitFor({ timeout: 30000 });
     assert.strictEqual(sha((await download(p, btn)).buf), sha(buf));
   }
@@ -307,6 +308,163 @@ test('password rooms: wrong password shares nothing, right one connects', async 
   await bob.fill('#gatePassword', 'correct horse');
   await bob.press('#gatePassword', 'Enter');
   await connectedPeers(bob, 2);
+});
+
+// ---- Transfer controls ------------------------------------------------------
+const file = (name, buffer, mimeType = 'application/octet-stream') => ({ name, mimeType, buffer: Buffer.from(buffer) });
+const row = (page, list, name) => page.locator(`#${list} .transfer-row`, { hasText: name }).first();
+const received = (page, name) => page.locator('#receivedList .received-item', { hasText: name });
+
+async function room(names) {
+  const owner = await newPage(names[0]);
+  const url = await createRoom(owner);
+  const people = [owner];
+  for (const name of names.slice(1)) {
+    const page = await newPage(name);
+    await page.goto(url);
+    await connectedPeers(page, people.length + 1);
+    people.push(page);
+  }
+  for (const page of people) await connectedPeers(page, people.length);
+  return { url, people };
+}
+
+const closeAll = (people) => Promise.all(people.map((p) => p.context().close()));
+
+test('receiver approves or rejects each incoming file', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  await b.uncheck('#autoAccept');
+  await a.setInputFiles('#fileInput', file('wanted.txt', 'yes'));
+  await a.setInputFiles('#fileInput', file('refused.txt', 'no'));
+  await row(b, 'incomingList', 'wanted.txt').locator('text=Wants to send').waitFor();
+  assert.strictEqual(await b.locator('#receivedList .received-item').count(), 0);
+  await row(b, 'incomingList', 'refused.txt').locator('text=Reject').click();
+  await row(a, 'outgoingList', 'refused.txt').locator('text=Rejected').waitFor();
+  await b.locator('#incomingList .transfer-row', { hasText: 'wanted.txt' }).locator('button', { hasText: 'Accept' }).click();
+  await received(b, 'wanted.txt').waitFor();
+  await row(a, 'outgoingList', 'wanted.txt').locator('text=Done · verified').waitFor();
+  assert.strictEqual(await received(b, 'refused').count(), 0);
+  await closeAll([a, b]);
+});
+
+test('large file: pause, resume, verify; cancel keeps the peer connected', async () => {
+  const { people: [a, b] } = await room(['Ann', 'Ben']);
+  const make = (name) => a.evaluate((name) => {
+    const bytes = new Uint8Array(60 * 1024 * 1024);
+    for (let i = 0; i < bytes.length; i += 4096) bytes[i] = i / 4096;
+    const data = new DataTransfer();
+    data.items.add(new File([bytes], name));
+    const input = document.getElementById('fileInput');
+    input.files = data.files;
+    input.dispatchEvent(new Event('change'));
+  }, name);
+
+  await make('big.bin');
+  await row(b, 'incomingList', 'big.bin').locator('button', { hasText: 'Pause' }).click();
+  await row(a, 'outgoingList', 'big.bin').locator('text=Paused').waitFor();
+  await b.waitForTimeout(700);
+  assert.strictEqual(await received(b, 'big.bin').count(), 0, 'nothing completes while paused');
+  await row(b, 'incomingList', 'big.bin').locator('button', { hasText: 'Resume' }).click();
+  await received(b, 'big.bin').waitFor({ timeout: 90000 });
+  await row(a, 'outgoingList', 'big.bin').locator('text=Done · verified').waitFor();
+  const got = await download(b, received(b, 'big.bin').locator('.download-btn'));
+  assert.strictEqual(got.buf.length, 60 * 1024 * 1024);
+  assert.strictEqual(got.buf[4096 * 7], 7);
+
+  await make('stop.bin');
+  await row(b, 'incomingList', 'stop.bin').waitFor(); // offered after hashing
+  await row(a, 'outgoingList', 'stop.bin').locator('button', { hasText: 'Cancel' }).click();
+  await row(b, 'incomingList', 'stop.bin').locator('text=Cancelled').waitFor();
+  await a.setInputFiles('#fileInput', file('after.txt', 'still connected'));
+  await received(b, 'after.txt').waitFor();
+  await closeAll([a, b]);
+});
+
+test('send to chosen people only; duplicates, previews, folders and expiry', async () => {
+  const { people: [a, b, c] } = await room(['Ann', 'Ben', 'Cat']);
+  await a.locator('#recipients label', { hasText: 'Cat' }).locator('input').uncheck();
+  await a.setInputFiles('#fileInput', file('only-ben.txt', 'private note', 'text/plain'));
+  await received(b, 'only-ben.txt').waitFor();
+  await c.waitForTimeout(500);
+  assert.strictEqual(await c.locator('#incomingList .transfer-row').count(), 0);
+
+  await a.setInputFiles('#fileInput', file('copy.txt', 'private note', 'text/plain'));
+  await received(b, 'copy.txt').locator('text=duplicate of only-ben.txt').waitFor();
+
+  await received(b, 'copy.txt').locator('.preview-btn').click();
+  await b.locator('#previewBody pre', { hasText: 'private note' }).waitFor();
+  await b.click('#previewClose');
+
+  const dir = path.join(tmp, 'pick');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'keep.txt'), 'k');
+  fs.writeFileSync(path.join(dir, 'skip.txt'), 's');
+  await a.setInputFiles('#folderInput', dir);
+  const folder = b.locator('.received-item--folder', { hasText: 'pick' });
+  await folder.locator('.folder-count', { hasText: '2 files' }).waitFor();
+  await folder.locator('input[aria-label="Include skip.txt"]').uncheck();
+  const zip = (await download(b, folder.locator('.zip-btn'))).buf.toString('latin1');
+  assert.ok(zip.includes('pick/keep.txt') && !zip.includes('pick/skip.txt'));
+
+  // Shorten the shortest option so the test does not wait five minutes.
+  await b.evaluate(() => (document.querySelector('#keepSelect option[value="300"]').value = '1'));
+  await b.selectOption('#keepSelect', '1');
+  await b.waitForFunction(() => !document.querySelector('#receivedList .received-item'), null, { timeout: 10000 });
+  await closeAll([a, b, c]);
+});
+
+// ---- Room controls ------------------------------------------------------------
+test('permissions, chat switch, route label, kick and block', async () => {
+  const { url, people: [a, b] } = await room(['Ann', 'Ben']);
+  await a.locator('.badge', { hasText: 'direct' }).waitFor({ timeout: 15000 });
+
+  await a.click('.manage-btn');
+  await a.uncheck('[data-perm="send"]');
+  await b.waitForFunction(() => document.getElementById('pickFilesBtn').disabled);
+  await a.uncheck('[data-perm="chat"]');
+  await b.waitForFunction(() => document.getElementById('chatInput').disabled);
+  await a.check('[data-perm="chat"]');
+  await a.check('[data-perm="invite"]');
+  await b.locator('#invitePanel').waitFor({ state: 'visible' });
+  assert.strictEqual(await b.locator('#ownerPanel').isVisible(), false);
+
+  await a.uncheck('#chatToggle');
+  for (const page of [a, b]) await page.waitForFunction(() => document.getElementById('chatInput').disabled);
+  await a.check('#chatToggle');
+
+  await a.click('.block-btn');
+  await b.waitForURL(/index\.html/, { timeout: 15000 });
+  await count(a, 1);
+  await b.goto(url);
+  await b.locator('#statusText', { hasText: /invalid|blocked/ }).waitFor();
+  await closeAll([a, b]);
+});
+
+test('guest links, participant limit, room lifetime and a second room', async () => {
+  const a = await newPage('Ann');
+  const first = await createRoom(a);
+  await a.check('#inviteGuest');
+  const guestLink = await invitation(a, first);
+  const g = await newPage('Gus');
+  await g.goto(guestLink);
+  await connectedPeers(g, 2);
+  await a.locator('.badge', { hasText: 'guest' }).waitFor();
+  assert.strictEqual(await g.evaluate(() => sessionStorage.getItem('droplink:session')), null);
+
+  await a.selectOption('#maxSelect', '2');
+  const late = await newPage('Lou');
+  await late.goto(guestLink);
+  await late.locator('#statusText', { hasText: 'full' }).waitFor();
+
+  await a.selectOption('#lifetimeSelect', '1800');
+  await g.locator('#roomExpiry', { hasText: 'Room closes at' }).waitFor();
+
+  const [second] = await Promise.all([a.context().waitForEvent('page'), a.click('text=Open another room')]);
+  await second.click('#createRoomBtn');
+  await second.waitForFunction(() => document.getElementById('qrCode')?.dataset.invite);
+  assert.notStrictEqual(await second.textContent('#roomCodeValue'), await a.textContent('#roomCodeValue'));
+  assert.strictEqual(await a.textContent('#userCount'), '2');
+  await closeAll([a, g, late]);
 });
 
 test('no page errors or CSP violations anywhere', () => {
