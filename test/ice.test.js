@@ -33,14 +33,37 @@ test('TURN without credentials is ignored rather than sent half-configured', () 
   assert.strictEqual(iceConfig({ TURN_URLS: 'turn:t.example:3478' }).turn, false);
 });
 
-test('GET /config serves the list uncached', async () => {
+test('the public list never carries TURN credentials, only whether a relay exists', () => {
+  const env = { STUN_URLS: 'none', TURN_URLS: 'turn:t.example:3478', TURN_SECRET: 'secret' };
+  const config = iceConfig(env, Date.now(), { includeTurn: false });
+  assert.deepStrictEqual(config.iceServers, []);
+  assert.strictEqual(config.relay, true);
+  assert.strictEqual(iceConfig({}, Date.now(), { includeTurn: false }).relay, false);
+});
+
+test('credential lifetime is clamped to between 5 minutes and a day', () => {
+  const now = Date.UTC(2026, 0, 1);
+  const life = (ttl) => Number(iceConfig({ TURN_URLS: 'turn:t', TURN_SECRET: 's', TURN_TTL: ttl }, now).iceServers[1].username.split(':')[0]) - now / 1000;
+  assert.strictEqual(life('1'), 300);
+  assert.strictEqual(life('9999999'), 86400);
+  assert.strictEqual(life(''), 3600);
+});
+
+test('GET /config serves the list uncached and without TURN secrets', async () => {
+  process.env.TURN_URLS = 'turn:t.example:3478';
+  process.env.TURN_SECRET = 'secret';
   process.env.PORT = '0';
   const server = require('../server/server');
   await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
   const response = await fetch(`http://localhost:${server.address().port}/config`);
   assert.strictEqual(response.status, 200);
   assert.strictEqual(response.headers.get('cache-control'), 'no-store');
-  assert.ok(Array.isArray((await response.json()).iceServers));
+  const body = await response.json();
+  assert.ok(Array.isArray(body.iceServers));
+  assert.ok(body.iceServers.every((server) => !server.username && !server.credential));
+  assert.strictEqual(body.relay, true);
+  delete process.env.TURN_URLS;
+  delete process.env.TURN_SECRET;
   for (const path of ['/sw.js', '/manifest.webmanifest']) {
     assert.strictEqual((await fetch(`http://localhost:${server.address().port}${path}`)).status, 200, path);
   }

@@ -8,6 +8,10 @@
 
 const { createStorage } = require('./storage');
 const { RoomService } = require('./rooms');
+const { iceConfig } = require('./ice');
+
+/** STUN and TURN servers, with fresh TURN credentials, for an admitted member. */
+const ice = () => iceConfig(process.env, Date.now()).iceServers;
 
 const ROOM_CODE_PATTERN = /^DL-[A-Z0-9]{5}$/;
 const HEARTBEAT_MS = 30000;
@@ -125,7 +129,7 @@ function attachSignaling(wss, options = {}) {
       const { roomCode, userId, token, conn, policy } = await rooms.create(msg.device);
       await attach(ws, roomCode, userId, conn, false);
       const roster = { [userId]: { perms: { send: true, chat: true, invite: true }, guest: false } };
-      send(ws, { type: 'room-created', roomCode, userId, token, owner: userId, peers: [], policy, roster });
+      send(ws, { type: 'room-created', roomCode, userId, token, owner: userId, peers: [], policy, roster, ice: ice() });
     },
 
     async 'join-room'(ws, msg) {
@@ -145,7 +149,7 @@ function attachSignaling(wss, options = {}) {
         send(ws, { type: 'waiting-approval', roomCode, userId, token });
         return direct(roomCode, owner, { type: 'join-request', userId, intro: String(msg.intro || '').slice(0, 600) });
       }
-      send(ws, { type: 'room-joined', roomCode, userId, token, owner, peers, policy, roster, guest });
+      send(ws, { type: 'room-joined', roomCode, userId, token, owner, peers, policy, roster, guest, ice: ice() });
       await broadcast(roomCode, { type: 'peer-joined', userId, member: roster[userId] }, userId);
     },
 
@@ -156,9 +160,16 @@ function attachSignaling(wss, options = {}) {
       if (result.error) return fail(ws, 'RESUME_FAILED');
       const { conn, pending, owner, policy, peers, requests, roster } = result;
       await attach(ws, roomCode, userId, conn, pending, policy);
-      send(ws, { type: pending ? 'waiting-approval' : 'resumed', roomCode, userId, token, owner, policy, peers, requests, roster });
+      send(ws, pending ? { type: 'waiting-approval', roomCode, userId, token } : { type: 'resumed', roomCode, userId, token, owner, policy, peers, requests, roster, ice: ice() });
       // The page reloaded: peers must discard the old link and expect a new one.
       if (fresh && !pending) await broadcast(roomCode, { type: 'peer-reset', userId }, userId);
+    },
+
+    /** Fresh TURN credentials before the old ones expire. Members only. */
+    async 'ice-refresh'(ws) {
+      if (!ws.roomCode || ws.pending) return;
+      const { isMember } = await rooms.touch(ws.roomCode, ws.userId);
+      if (isMember) send(ws, { type: 'ice', ice: ice() });
     },
 
     async signal(ws, msg) {
@@ -185,7 +196,7 @@ function attachSignaling(wss, options = {}) {
       if (refused(ws, result)) return;
       if (!result.approved) return direct(ws.roomCode, msg.userId, { type: 'denied' });
       const { peers, owner, policy, roster, guest } = result;
-      await direct(ws.roomCode, msg.userId, { type: 'approved', peers, owner, policy, roster, guest });
+      await direct(ws.roomCode, msg.userId, { type: 'approved', peers, owner, policy, roster, guest, ice: ice() });
       await broadcast(ws.roomCode, { type: 'peer-joined', userId: msg.userId, member: roster[msg.userId] }, msg.userId);
     },
 

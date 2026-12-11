@@ -69,6 +69,24 @@ test('create, invite, join, signal and leave without any names on the server', a
   owner.close(); ws.close();
 });
 
+test('ICE servers reach admitted members only, and can be refreshed', async () => {
+  const { owner, room, ticket } = await hostRoom();
+  assert.ok(Array.isArray(room.ice), 'room-created carries ICE servers');
+  const { ws, reply } = await join(room, ticket);
+  assert.ok(Array.isArray(reply.ice), 'room-joined carries ICE servers');
+  await owner.next(); // peer-joined
+  ws.sendJ({ type: 'ice-refresh' });
+  const refreshed = await ws.next();
+  assert.strictEqual(refreshed.type, 'ice');
+  assert.ok(Array.isArray(refreshed.ice));
+  // A socket that never joined a room gets nothing.
+  const stranger = await client();
+  stranger.sendJ({ type: 'ice-refresh' });
+  stranger.sendJ({ type: 'create-room' });
+  assert.strictEqual((await stranger.next()).type, 'room-created');
+  owner.close(); ws.close(); stranger.close();
+});
+
 test('approval holds a device outside the room until the owner accepts', async () => {
   const { owner, room, ticket } = await hostRoom();
   owner.sendJ({ type: 'set-policy', approval: true });

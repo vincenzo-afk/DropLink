@@ -176,10 +176,8 @@
     connect();
   }
 
-  /** STUN/TURN servers from the server; strict mode keeps only this site's own. */
+  /** Public STUN servers from the server; TURN arrives once we are admitted (see applyIce). */
   async function loadIceConfig() {
-    const strict = window.DropLinkSettings.get('strict');
-    const ownHost = (url) => String(url).replace(/^(stun|turns?):/, '').split(/[:?]/)[0] === window.location.hostname;
     let servers = null;
     try {
       const response = await fetch('config', { cache: 'no-store' });
@@ -187,9 +185,26 @@
     } catch {
       /* keep the built-in list */
     }
-    servers = servers || window.DropLinkWebRTC.WebRTCManager.iceServers;
-    if (strict) servers = servers.filter((server) => [].concat(server.urls).every(ownHost));
-    window.DropLinkWebRTC.WebRTCManager.setIceServers(servers);
+    applyIce(servers || window.DropLinkWebRTC.WebRTCManager.iceServers);
+  }
+
+  let iceRefresh = null;
+  /**
+   * Use a server list; strict mode keeps only this site's own servers. Short-lived
+   * TURN credentials ("expiry:droplink") are renewed over the socket before they lapse.
+   */
+  function applyIce(servers) {
+    if (!Array.isArray(servers)) return;
+    const ownHost = (url) => String(url).replace(/^(stun|turns?):/, '').split(/[:?]/)[0] === window.location.hostname;
+    const usable = servers.filter((server) => server && (typeof server.urls === 'string' || Array.isArray(server.urls)));
+    const list = window.DropLinkSettings.get('strict') ? usable.filter((server) => [].concat(server.urls).every(ownHost)) : usable;
+    window.DropLinkWebRTC.WebRTCManager.setIceServers(list);
+    clearTimeout(iceRefresh);
+    const expiry = Math.min(...list.map((s) => Number(String(s.username || '').split(':')[0]) || Infinity));
+    if (Number.isFinite(expiry)) {
+      const wait = Math.max(60000, (expiry * 1000 - Date.now()) * 0.75);
+      iceRefresh = setTimeout(() => transmit({ type: 'ice-refresh' }), Math.min(wait, 2 ** 31 - 1));
+    }
   }
 
   function transmit(message) {
@@ -294,7 +309,10 @@
   }
 
   async function handleServerMessage(msg) {
+    if (msg.ice) applyIce(msg.ice);
     switch (msg.type) {
+      case 'ice':
+        break;
       case 'room-created':
       case 'room-joined': {
         Object.assign(session, { roomCode: msg.roomCode, userId: msg.userId, token: msg.token, ticket: undefined });

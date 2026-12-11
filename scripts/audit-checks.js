@@ -120,6 +120,10 @@ async function features(base) {
     const urls = iceServers.flatMap((s) => [].concat(s.urls));
     expect(urls.every((u) => /^(stun|turns?):/.test(u)), 'unexpected server type');
   });
+  await check('network', 'relay (TURN) credentials are never published to anonymous visitors', async () => {
+    const { iceServers } = await (await fetch(`${base}/config`)).json();
+    expect(iceServers.every((s) => !s.username && !s.credential), 'TURN credentials in /config');
+  });
   await check('privacy', 'offline cache never touches signaling or config', () => {
     const sw = read('sw.js');
     expect(/ws\|config\|health/.test(sw) && /method !== 'GET'/.test(sw) && /url\.origin !== self\.location\.origin/.test(sw), 'too broad');

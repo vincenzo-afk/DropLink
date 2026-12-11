@@ -41,10 +41,10 @@ app.get('/', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'index.html')));
 app.get('/favicon.ico', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'assets', 'favicon.ico')));
 app.get('/room', (req, res) => res.sendFile(path.join(CLIENT_DIR, 'room.html')));
 
-// ICE servers (STUN/TURN). Fetched per room visit so TURN credentials stay short-lived.
+// Public ICE servers: STUN only. TURN credentials go to admitted room members over the socket.
 app.get('/config', (req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json(iceConfig());
+  res.json(iceConfig(process.env, Date.now(), { includeTurn: false }));
 });
 
 app.get('/health', (req, res) => {
