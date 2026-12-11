@@ -202,6 +202,51 @@ class WebRTCManager extends EventTarget {
   }
 
   // ---------------------------------------------------------------------
+  // Key rotation
+  // ---------------------------------------------------------------------
+
+  /** Replace every session key with one from fresh ephemeral key pairs. */
+  rotateKeys() {
+    for (const [peerId, peer] of this.peers.entries()) {
+      if (!peer.connected) continue;
+      // One side drives each pair, so two rotations can never collide.
+      if (this.localUserId < peerId) this._startRekey(peer);
+      else this._send(peer, { type: 'rekey-please' });
+    }
+  }
+
+  async _startRekey(peer) {
+    if (peer.rekey) return;
+    peer.rekey = { epoch: (peer.sendEpoch + 1) % 256 };
+    peer.rekey.ephemeral = await window.DropLinkSecure.createEphemeral();
+    await this._send(peer, {
+      type: 'rekey',
+      epoch: peer.rekey.epoch,
+      ephemeral: window.DropLinkSecure.toBase64Url(peer.rekey.ephemeral.publicRaw),
+    });
+  }
+
+  async _handleRekey(peerId, peer, msg) {
+    const Secure = window.DropLinkSecure;
+    const theirs = Secure.fromBase64Url(msg.ephemeral);
+    if (msg.type === 'rekey') {
+      const ephemeral = await Secure.createEphemeral();
+      peer.keys.set(msg.epoch, await this._deriveKey(peerId, ephemeral, theirs, msg.epoch));
+      // The reply goes out under the old key, then we switch.
+      await this._send(peer, { type: 'rekey-ack', epoch: msg.epoch, ephemeral: Secure.toBase64Url(ephemeral.publicRaw) });
+    } else {
+      if (!peer.rekey || peer.rekey.epoch !== msg.epoch) return;
+      peer.keys.set(msg.epoch, await this._deriveKey(peerId, peer.rekey.ephemeral, theirs, msg.epoch));
+      peer.rekey = null;
+    }
+    const previous = peer.sendEpoch;
+    peer.sendEpoch = msg.epoch;
+    // Old key stays briefly for frames already in flight, then is discarded.
+    setTimeout(() => peer.keys.delete(previous), 10000);
+    this._emit('peer-rekeyed', { peerId, epoch: msg.epoch });
+  }
+
+  // ---------------------------------------------------------------------
   // File transfer
   // ---------------------------------------------------------------------
 
@@ -402,6 +447,13 @@ class WebRTCManager extends EventTarget {
         this._emit('peer-connected', { peerId, username: peer.username, safety: peer.safety });
         break;
       }
+      case 'rekey':
+      case 'rekey-ack':
+        await this._handleRekey(peerId, peer, msg);
+        break;
+      case 'rekey-please':
+        if (this.localUserId < peerId) await this._startRekey(peer);
+        break;
       case 'file-meta': {
         msg.name = sanitizeFileName(msg.name);
         msg.folderPath = sanitizeRelativePath(msg.folderPath);
