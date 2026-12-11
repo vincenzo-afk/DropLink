@@ -15,7 +15,8 @@ async function headers(base) {
     'x-content-type-options': /nosniff/,
     'x-frame-options': /DENY/,
     'referrer-policy': /no-referrer/,
-    'permissions-policy': /camera=\(\)/,
+    // Microphone and screen capture only for this site (calls); camera and location never.
+    'permissions-policy': /camera=\(\).*microphone=\(self\).*display-capture=\(self\).*geolocation=\(\)/,
     'cross-origin-opener-policy': /same-origin/,
   };
   for (const [header, pattern] of Object.entries(required)) {
@@ -110,6 +111,36 @@ async function privacy() {
   });
 }
 
+async function features(base) {
+  const read = (file) => fs.readFileSync(path.join(root, 'client', file), 'utf8');
+  await check('network', 'ICE configuration is never cached and lists only STUN/TURN', async () => {
+    const res = await fetch(`${base}/config`);
+    expect(res.headers.get('cache-control') === 'no-store', 'cacheable');
+    const { iceServers } = await res.json();
+    const urls = iceServers.flatMap((s) => [].concat(s.urls));
+    expect(urls.every((u) => /^(stun|turns?):/.test(u)), 'unexpected server type');
+  });
+  await check('privacy', 'offline cache never touches signaling or config', () => {
+    const sw = read('sw.js');
+    expect(/ws\|config\|health/.test(sw) && /method !== 'GET'/.test(sw) && /url\.origin !== self\.location\.origin/.test(sw), 'too broad');
+  });
+  await check('privacy', 'no analytics or tracking code', () => {
+    const code = fs.readdirSync(path.join(root, 'client/js')).map((f) => read(`js/${f}`)).join('\n') + read('index.html') + read('room.html');
+    expect(!/google-analytics|googletagmanager|gtag\(|segment\.(io|com)|mixpanel|hotjar|facebook\.net|doubleclick|sentry\.io|clarity\.ms/i.test(code), 'tracker found');
+  });
+  await check('privacy', 'fonts are bundled, not fetched from a font service', () => {
+    const css = read('css/style.css');
+    expect(!/@import|url\(\s*['"]?https?:/i.test(css) && /url\(['"]?\.\.\/vendor\/fonts\//.test(css), 'external font');
+  });
+  await check('chat', 'messages are rendered without innerHTML', () => {
+    expect(!/innerHTML/.test(read('js/chat.js')), 'innerHTML in chat');
+  });
+  await check('media', 'call signaling travels only inside the encrypted channel', () => {
+    const media = read('js/media.js');
+    expect(!/WebSocket|socket\.send|fetch\(/.test(media) && /link\(\)\.send/.test(media), 'media signaling leaves the channel');
+  });
+}
+
 async function run(target) {
   const base = (target || (await localServer())).replace(/\/$/, '');
   console.log(`Auditing ${base}\n`);
@@ -117,6 +148,7 @@ async function run(target) {
   await signaling(base);
   await encryption();
   await privacy();
+  await features(base);
 }
 
 module.exports = { run };
