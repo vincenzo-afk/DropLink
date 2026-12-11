@@ -59,6 +59,8 @@ function safeLookup(hostname, options, callback) {
 }
 
 const app = express();
+app.disable('x-powered-by');
+app.use(compression());
 
 // Small per-client budget so the preview fetcher can't be used as a proxy.
 const previewHits = new Map();
