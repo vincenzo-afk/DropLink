@@ -1,9 +1,17 @@
 {
   "name": "droplink",
   "version": "1.0.0",
-  "description": "Decentralized, zero-storage peer-to-peer file, folder, link and chat sharing platform.",
+  "description": "Private peer-to-peer sharing in the browser: end-to-end encrypted files, folders, chat, voice messages, calls and screen sharing.",
   "main": "server/server.js",
   "private": true,
+  "homepage": "https://droplink-black.vercel.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vincenzo-afk/DropLink.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vincenzo-afk/DropLink/issues"
+  },
   "scripts": {
     "start": "node server/server.js",
     "dev": "node --watch server/server.js",
@@ -15,14 +23,18 @@
   "keywords": [
     "webrtc",
     "p2p",
+    "peer-to-peer",
     "file-sharing",
+    "end-to-end-encryption",
+    "chat",
+    "privacy",
     "websocket",
-    "peer-to-peer"
+    "pwa"
   ],
   "author": "",
   "license": "MIT",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20"
   },
   "dependencies": {
     "compression": "^1.8.2",

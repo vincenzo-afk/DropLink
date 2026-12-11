@@ -1,94 +1,112 @@
+<div align="center">
+
+<img src="client/assets/logo.svg" alt="" width="72" height="72">
+
 # DropLink
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org/)
+**Private, peer-to-peer sharing in the browser.** Files, folders, chat, voice messages, calls and screen shares go straight from one browser to another, end-to-end encrypted. The server only introduces the browsers and never sees your content.
+
+[![CI](https://github.com/vincenzo-afk/DropLink/actions/workflows/ci.yml/badge.svg)](https://github.com/vincenzo-afk/DropLink/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org/)
 [![WebRTC](https://img.shields.io/badge/WebRTC-P2P-blue.svg)](https://webrtc.org/)
 
-**DropLink** is a decentralized, zero-storage peer-to-peer sharing platform. Files, folders, chat, voice messages, calls and screen shares move **directly between browsers** over an encrypted WebRTC connection. The server only facilitates the initial handshake and never sees or stores your files or messages.
+**[Open DropLink →](https://droplink-black.vercel.app)**
 
-## 🚀 Key Features
-
-- 🔒 **Zero Storage** — The server stores no files or messages. Large received files are buffered in the receiver's own browser storage until discarded.
-- 🤝 **True Peer-to-Peer** — Transfers use WebRTC DataChannels, bypassing upload/download servers.
-- 🔐 **End-to-End Encrypted** — Every frame is encrypted with AES-256-GCM using keys only the two browsers hold.
-- ⏳ **Ephemeral Rooms** — Rooms exist only in memory and expire automatically after inactivity.
-- 🚫 **No Accounts, No Tracking** — Join with an invitation link or QR scan; no personal data required.
-- 📁 **Folder Sharing** — Supports directory sharing with automatic client-side ZIP reconstruction.
-- 📋 **Paste to Send** — Paste a screenshot or copied file to share it instantly.
-- 🖼️ **Previews & Download All** — Image thumbnails, one-click ZIP of everything received, typing indicator.
-- 🔁 **Resilient** — Signaling reconnects automatically without interrupting transfers; refreshing keeps you in the room.
-- 🌓 **Adaptive UI** — Fully responsive, minimal interface with dark and light mode support.
+</div>
 
 ---
 
-## 📤 Transfers
+## Contents
 
-- **Choose recipients** for each file, instead of always sending to everyone.
-- **Accept or reject** each incoming file, or turn on auto-accept.
-- **Pause, resume, cancel and prioritize** without disconnecting. Incoming and outgoing queues are independent.
-- **Verified**: SHA-256 is checked after every transfer, and files you already received are marked as duplicates.
-- **Automatic retry** after a failed check or a dropped connection, resuming where possible.
-- **Large files** are streamed to disk-backed browser storage rather than held in memory. The practical limit is the receiver's free browser quota.
-- **Previews** for images, PDF, video and audio.
-- **Folders**: download only the files you tick, as a ZIP.
-- **Expiry**: discard received files after 5 minutes, 30 minutes or 1 hour.
+- [Why DropLink](#why-droplink)
+- [Features](#features)
+- [Quick start](#quick-start)
+- [How it works](#how-it-works)
+- [Security model](#security-model)
+- [Configuration](#configuration)
+- [Deployment](#deployment)
+- [Testing](#testing)
+- [Project structure](#project-structure)
+- [Contributing](#contributing)
+- [License](#license)
 
-## 👥 Room Controls
+## Why DropLink
 
-- The **owner** can lock the room, require approval, switch chat off, cap participants (2 to 16, default 8), set the room to expire, or destroy it.
-- **Per-person permissions** to send files, send messages and invite others.
-- **Guest links** admit someone without saving room credentials in their browser.
-- **Kick** removes a person. **Block** also revokes their invitation and refuses that browser.
-- **Private by default**: a room code alone cannot join a room; an invitation is required.
-- **Several rooms** at once, one per browser tab.
-- Each participant shows whether the connection is direct or relayed.
+- **Nothing is stored on a server.** Content travels over WebRTC data channels between browsers. Rooms live in memory, or in Redis with short expiry times, and disappear on their own.
+- **End-to-end encrypted.** Every frame is sealed with AES-256-GCM under keys that only the two browsers hold. The signaling server is treated as untrusted.
+- **No accounts and no tracking.** You join with an invitation link or a QR code. The page loads nothing from other sites: no analytics, no external fonts and no CDN scripts.
+- **Nothing to install.** It works in any modern browser and can be installed as an app.
 
-## 💬 Chat and Calls
+## Features
 
-- **Markdown**: `**bold**`, `_italic_`, `` `code` ``, code blocks, `> quotes`, `- lists` and links. Messages are built from DOM nodes and never parsed as HTML.
-- **Reply, react, edit and delete.** Edits are marked as edited, and only the author can edit or delete a message.
-- **Search** this session's messages (Ctrl+K).
-- **Disappearing messages** after 1 minute, 10 minutes or 1 hour.
-- **Attachments** in chat: images shown inline, other files up to 16 MB, and **voice messages** of up to 5 minutes.
-- **Audio calls and screen sharing** between everyone in the room. Call setup travels inside the encrypted data channel, never through the server, so the call's encryption keys are verified end to end.
+### Transfers
 
-## 🌐 Connectivity
+- Send files and whole folders (folders arrive as a ZIP built in your browser), or paste screenshots and copied files.
+- Choose the recipients of each file. Each person can accept or reject an incoming file, or turn on auto-accept.
+- Pause, resume, cancel and reorder transfers without dropping the connection.
+- **Integrity:** every file is checked with SHA-256 after transfer, and duplicates are flagged. Failed or interrupted transfers are retried automatically, resuming where possible.
+- **Large files** are streamed into disk-backed browser storage rather than memory. The limit is the receiver's free browser storage.
+- Previews of images, PDF, video and audio. Folders can be partly downloaded, and everything received can be downloaded at once.
+- Received files can be discarded automatically after 5 minutes, 30 minutes or 1 hour.
 
-- **TURN support**: set `TURN_URLS` with static credentials or a shared secret, so restrictive networks can connect through a relay.
-- **Automatic fallback**: if a direct connection fails, the next attempt goes through the relay.
-- **Connection recovery**: a link that drops after a network change or sleep is rebuilt within seconds, and transfers continue from where they stopped.
-- **Diagnostics** (Alt+N): connection state, path type (local, direct or relayed), IPv4 or IPv6, round-trip time, bandwidth estimate and packet loss for each person. Includes a "Test this network" check and plain-language reasons when a connection fails.
-- **Adaptive sending**: the send window follows each connection's measured bandwidth and latency, on top of the adaptive chunk sizes.
-- **Offline queue**: files for someone who leaves are kept in this tab's memory for a time you choose. They are resent, after you confirm, if that person comes back.
-- **IPv6** candidates are used when the network provides them.
+### Chat and calls
 
-## 🛡️ Privacy Tools
+- Markdown: `**bold**`, `_italic_`, `` `code` ``, code blocks, quotes, lists and links. Messages are built from DOM nodes and never parsed as HTML.
+- Reply, react, edit and delete. Edits are marked, and only the author can change or delete a message.
+- Search (Ctrl+K) and disappearing messages (1 minute, 10 minutes or 1 hour).
+- Images inline, other attachments up to 16 MB, and voice messages up to 5 minutes.
+- **Audio calls and screen sharing** for everyone in the room. Call setup runs inside the encrypted data channel instead of through the server, so the call's keys are verified end to end.
 
-- **Privacy dashboard** (Alt+P): what leaves the browser and why, and every network request the page made, with anything from another site flagged as a possible tracker. It also audits local storage, sessionStorage, cookies, IndexedDB, temporary files and the offline cache, with buttons to clear them.
-- **Strict privacy mode**: no third-party servers (STUN is dropped unless it is hosted on the same domain) and no link details.
-- **No analytics, no external fonts, no third-party requests**, enforced by the Content Security Policy and checked by the audit.
-- **Metadata warnings** before sending: GPS location, camera details, document authors and editing history. Photos can be cleaned with one click, or always (EXIF removal).
-- **Optional link details** in chat, built from the address itself. They warn about plain http, look-alike domains, raw IP addresses and embedded user names, and nothing is fetched.
-- **Cleanup on leaving**: temporary files and session data are always removed; optionally your saved name and settings too.
+### Rooms and permissions
 
-## ✨ Everyday Use
+- The owner can lock the room, approve each new device, turn chat off, cap participants (2 to 16), set the room to expire, or destroy it.
+- Per-person permissions to send files, send messages and invite others. Kick or block people.
+- Invitation links can expire after 10 minutes, 1 hour or 24 hours, and can be single-use. Guest links admit someone without saving room credentials in their browser.
+- Optional room password, plus a safety number to verify each person.
 
-- **Keyboard shortcuts** (press `?`), including Alt+U to send files, Alt+C to join or leave a call and Alt+M to mute.
-- **Review before sending**: dropped files open a tray where you can preview, rename, check warnings and remove files (optional for picked files too).
-- **Warnings** for files that can run code and for files too large for the receiver's free storage.
-- **Transfer history** for the current session only.
-- **Save to a chosen folder** in Chromium browsers. Name clashes become `name (1).ext`, and repeat downloads in a session are numbered too.
-- **Paste several files** at once, as copied in a file manager.
-- **Phone layout** with Files, Chat and People tabs, plus a Share button that hands received files to other apps.
-- **Installable app (PWA)** that opens offline. Only the app itself is cached, never anything you send or receive.
-- **Notifications and sounds** for each event (messages, file requests, finished transfers, people joining, calls), with volume. They appear only while the tab is in the background.
-- **Appearance**: accent colour, density and text size.
-- **Accessibility**: skip links, focus kept inside dialogs, live regions for chat and status, labelled controls and reduced motion.
-- **Languages**: English, Español, Français, Deutsch and हिन्दी.
+### Connectivity
 
----
+- **TURN relay support**, with static or short-lived credentials. If a direct connection fails, the next attempt goes through the relay.
+- **Recovery:** a link that drops after a network change or sleep is rebuilt within seconds, and transfers continue.
+- **Diagnostics** (Alt+N): for each person, the path type (local, direct or relayed), IPv4 or IPv6, round-trip time, bandwidth and packet loss. Also a "Test this network" check and plain-language reasons when a connection fails.
+- **Adaptive sending:** chunk size and send window follow each link's measured bandwidth and latency.
+- **Offline queue:** files for someone who leaves are held in the tab's memory for a time you choose. When that person returns, you confirm before they are resent.
 
-## 🏗️ Architecture
+### Privacy tools
+
+- **Privacy dashboard** (Alt+P) shows what leaves the browser and why, and lists every network request the page made, flagging anything from another site. It also audits local storage, cookies, IndexedDB and the offline cache, with buttons to clear them.
+- **Strict mode** uses no third-party servers (STUN only if it is on the same domain) and turns off link details.
+- **Metadata warnings** before sending: GPS location, camera details, document authors and editing history. Photo metadata can be removed with one click or automatically.
+- **Link details** are computed from the address alone and never fetched. They warn about plain http, look-alike domains, raw IP addresses and embedded user names.
+- **Cleanup on leaving** always removes temporary files and session data. It can also remove your saved name and settings.
+
+### Everyday use
+
+- Keyboard shortcuts (press `?`), a review tray before sending (preview, rename, see warnings) and warnings for executable files.
+- Session-only transfer history.
+- Save to a chosen folder (Chromium browsers). Name clashes become `name (1).ext`.
+- Phone layout with Files, Chat and People tabs, and a Share button that hands received files to other apps.
+- Installable app (PWA). Only the app itself is cached, never your files or messages.
+- Per-event notifications and sounds, accent colour, density and text size, dark and light themes.
+- Accessibility: skip links, focus kept inside dialogs, live regions, labelled controls and reduced motion.
+- Available in English, Español, Français, Deutsch and हिन्दी.
+
+## Quick start
+
+Requires **Node.js 20 or later**.
+
+```bash
+git clone https://github.com/vincenzo-afk/DropLink.git
+cd DropLink
+npm install
+npm start          # http://localhost:3000
+npm run dev        # restarts on file changes
+```
+
+Open the address in two tabs or on two devices on the same network, create a room in one and open the invitation in the other. Calls, clipboard access and installation need a secure origin: `localhost` is enough for testing, and HTTPS is required anywhere else.
+
+## How it works
 
 ```mermaid
 graph LR
@@ -96,189 +114,142 @@ graph LR
     A[Browser A]
     B[Browser B]
     end
-    
-    S[Signaling Server<br/>Node.js + ws]
-    
-    A <-->|WebSocket: SDP/ICE| S
-    B <-->|WebSocket: SDP/ICE| S
-    
-    A <==>|WebRTC DataChannel<br/>Direct & Encrypted| B
+    S[Signaling server<br/>Node.js + ws]
+    A <-->|WebSocket: room tickets, SDP, ICE| S
+    B <-->|WebSocket: room tickets, SDP, ICE| S
+    A <==>|WebRTC data channel<br/>AES-256-GCM| B
 ```
 
-- **Signaling Server** (`server/`): A lightweight Express + WebSocket (`ws`) service that manages room codes and relays WebRTC handshake signals (SDP/ICE).
-- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (16KB to 256KB, adapting to the link) and encrypted with per-pair session keys.
+1. The room creator shares a link of the form `…/room.html#r=CODE&k=SECRET&t=TICKET`. Everything after `#` stays in the browser and is never sent to any server. The browser later presents the ticket to the server to join, and the server stores only its hash.
+2. Both browsers connect to the signaling server, which checks the invitation ticket and relays the WebRTC handshake.
+3. Each pair of browsers runs an ephemeral ECDH key exchange, signed with ECDSA and bound to the invitation secret (and the room password, if one is set). The pair derives AES-GCM keys with HKDF.
+4. From then on, files, chat and call setup travel only over the encrypted data channel. Audio and screen shares use a separate media connection whose DTLS fingerprints are confirmed over that channel.
 
----
-
-## 🛠️ Tech Stack
-
-- **Frontend**: Vanilla JavaScript, HTML5, CSS3 (CSS Variables)
-- **Backend**: Node.js, Express.js
-- **Signaling**: WebSocket (`ws`)
-- **Transport**: WebRTC `RTCDataChannel`
-- **Security**: Web Crypto API (ECDH, ECDSA, HKDF, HMAC, PBKDF2, AES-256-GCM)
-- **Hosting**: Vercel (static client + one Node function), optional Redis
-- **Utilities**: [qrcodejs](https://github.com/davidshimjs/qrcodejs), [JSZip](https://stuk.github.io/jszip/)
-
----
-
-## 📦 Installation
-
-### Prerequisites
-- **Node.js** ≥ 18.0.0
-- **npm** (comes with Node.js)
-
-### Setup
-```bash
-# Clone the repository
-git clone https://github.com/vincenzo-afk/DropLink.git
-
-# Navigate to the project directory
-cd DropLink
-
-# Install dependencies
-npm install
-```
-
----
-
-## 🚦 Getting Started
-
-### Local Development
-To start the server in production mode:
-```bash
-npm start
-```
-
-For development with automatic restarts on file changes:
-```bash
-npm run dev
-```
-
-The application will be available at `http://localhost:3000`. To test P2P functionality, open the URL in two different browser tabs or devices.
-
-### Running Tests
-```bash
-npm test          # server, signaling, ICE config, transfer engine and crypto tests
-npm run test:e2e  # real multi-browser WebRTC tests: files, chat, calls, screen sharing, settings
-                  # (needs local Chrome or Edge; override with CHROME_PATH; BASE_URL tests a deployment)
-```
-
-### Environment Variables
-| Variable | Purpose |
+| Part | Technology |
 |---|---|
-| `PORT` | Port to listen on (default 3000) |
-| `REDIS_URL` / `KV_URL` | Shared room store when running more than one instance |
-| `STUN_URLS` | Comma-separated STUN servers (default Google's); `none` turns STUN off |
-| `TURN_URLS` | Comma-separated TURN servers, e.g. `turn:turn.example.com:3478,turns:turn.example.com:443?transport=tcp` |
-| `TURN_USERNAME` + `TURN_CREDENTIAL` | Static TURN credentials |
-| `TURN_SECRET` (+ `TURN_TTL`) | Shared secret for short-lived TURN credentials (coturn `use-auth-secret`) |
+| Client | Vanilla JavaScript, HTML and CSS, with no build step |
+| Server | Node.js, Express, `ws` |
+| Crypto | Web Crypto: ECDH, ECDSA, HKDF, HMAC, PBKDF2, AES-256-GCM |
+| Storage | In memory, or Redis when several instances run |
+| Bundled libraries | [qrcodejs](https://github.com/davidshimjs/qrcodejs), [JSZip](https://stuk.github.io/jszip/) |
 
----
+## Security model
 
-## 🏠 Self-Hosting
-
-Run your own signaling server, and optionally your own relay, so no third party is involved:
-
-```bash
-docker compose up -d                                              # DropLink on port 3000
-TURN_HOST=turn.example.com TURN_SECRET=$(openssl rand -hex 32) \
-  docker compose --profile turn up -d                             # plus a coturn relay
-```
-
-Serve it over HTTPS (calls, clipboard and the installable app need a secure origin). With your own TURN server and `STUN_URLS=none`, the browsers contact only your server. The bundled coturn configuration refuses to relay into private address ranges.
-
----
-
-## ☁️ Deploying to Vercel
-
-Import the repository in Vercel (or run `vercel --prod`). [vercel.json](vercel.json) serves `client/` as static files and runs signaling as a Node function.
-
-**Connect a Redis store for production** (Vercel Marketplace → Upstash for Redis, free plan). Vercel can run several instances that do not share memory, so without Redis two people may occasionally fail to find the same room. DropLink uses Redis automatically when `REDIS_URL` or `KV_URL` is set. It holds only room codes, random ids, ticket hashes and handshake messages, which expire on their own; `/health` reports `sharedStore: true` when active.
-
----
-
-## 🔒 Security Model
-
-The signaling server is treated as untrusted. It sees room codes, random device ids, invite tickets and WebRTC handshake data. It never receives encryption secrets, passwords, display names, file names or content.
+The signaling server sees room codes, random device ids, invitation ticket hashes and WebRTC handshake data. It never receives encryption secrets, passwords, display names, file names or any content.
 
 | Protection | How it works |
 |---|---|
-| Invitations | A 128-bit secret lives after `#` in the link and is never sent to the server. A separate 128-bit ticket admits you; the server stores only its hash. |
-| Expiry and one-time links | The owner picks 10 minutes, 1 hour or 24 hours, and may make a link single-use. |
-| Room password | Stretched with PBKDF2 and mixed into the handshake. A wrong password means nothing is shared. |
-| Forward secrecy | Each pair of browsers runs an ephemeral ECDH exchange; private keys are not exportable or kept. |
-| Key rotation | On demand, and whenever someone leaves. |
-| Peer verification | Compare the 20-digit safety number shown for each person. |
-| Device approval and lock | The owner can admit devices one by one, or stop all new joins. |
-| Room destruction | Tickets and sessions are deleted at once and every browser is wiped. |
-| Privacy options | Hide file names and strip photo metadata (sends files without folder structure); clear copied links after 60 seconds. |
-| Browser hardening | Strict Content Security Policy, HSTS and isolation headers; no third-party requests for scripts or fonts; no link previews. |
+| Invitations | A 128-bit secret lives in the link fragment. A separate 128-bit ticket admits you, and the server stores only its hash. |
+| Room password | Stretched with PBKDF2 and mixed into the handshake. With a wrong password, the browsers share nothing. |
+| Forward secrecy | Ephemeral, non-exportable ECDH keys for each pair. Keys rotate on demand and whenever someone leaves. |
+| Verification | Compare the 20-digit safety number shown for each person. |
+| Access control | Device approval, room lock, kick, block, and room destruction that wipes every browser. |
+| Browser hardening | Strict Content Security Policy, HSTS, cross-origin isolation headers and a minimal Permissions Policy. |
+| Untrusted peers | Every message from another browser is size-checked and type-checked. Chat is rendered without HTML, and attachments are downloaded rather than opened inline. |
 
-### Limits to know about
-- **Trust in the website itself.** The server delivers the JavaScript, so a compromised host could ship altered code. Browser-based encryption cannot remove that.
-- **IP addresses.** Peer-to-peer connections reveal your IP address to the others in the room, and the STUN servers (Google) see it too.
-- **Passwords** are checked between browsers, not by the server. Someone holding the link could try to guess a weak password.
-- **A relay (TURN) is only used if one is configured**, and the public deployment has none. Without one, some restrictive networks cannot connect.
-- **Calls are a mesh**: each person sends audio to everyone else, which suits small groups.
-- **Deleting and disappearing messages** rely on the other people's DropLink pages honouring the request. Someone can still have taken a screenshot or used a modified client.
-- **Offline queue matching is by display name**, which is why resending needs your confirmation.
-- **Send and chat permissions** are enforced by the receiving browsers, because the server never sees that traffic.
-- **Blocking** identifies a browser, not a person. Clearing site data or using another device gets past it, though the revoked invitation stays unusable.
-- This has not had an independent security review.
+**Known limits.** No browser-based encryption can protect against the host itself:
 
-### Security audit mode
+- **The host serves the code.** A compromised host could ship altered JavaScript.
+- **IP addresses.** Peer-to-peer connections reveal your IP address to the others in the room and to the STUN server. Strict mode, your own STUN server or TURN-only setups reduce this.
+- **No TURN on the public site.** The public deployment has no TURN relay, so some restrictive networks cannot connect.
+- **Calls are a mesh.** Each person sends audio to everyone else, which suits small groups.
+- **Permissions, message deletion and expiry** are enforced by the other people's DropLink pages. A modified client or a screenshot can get around them.
+- **The offline queue matches people by display name**, which is why resending needs your confirmation.
+- **Blocking identifies a browser, not a person.**
+- **No independent audit.** DropLink has not had an independent security review.
+
+Run the built-in checks against a local server or a deployment:
+
 ```bash
-npm run audit:security                          # local server
-npm run audit:security -- https://your-site     # a deployment
+npm run audit:security
+npm run audit:security -- https://your-site.example
 ```
 
----
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
-## 📂 Project Structure
+## Configuration
+
+| Variable | Purpose |
+|---|---|
+| `PORT` | Port to listen on (default `3000`) |
+| `REDIS_URL` / `KV_URL` | Shared room store, needed when more than one instance runs |
+| `STUN_URLS` | Comma-separated STUN servers (default: Google). `none` turns STUN off |
+| `TURN_URLS` | Comma-separated TURN servers, e.g. `turn:turn.example.com:3478,turns:turn.example.com:443?transport=tcp` |
+| `TURN_USERNAME`, `TURN_CREDENTIAL` | Static TURN credentials |
+| `TURN_SECRET`, `TURN_TTL` | Shared secret for short-lived TURN credentials (coturn `use-auth-secret`), and their lifetime in seconds |
+
+Browsers fetch this configuration from `GET /config`, which is never cached.
+
+## Deployment
+
+### Docker
+
+```bash
+docker compose up -d                                   # DropLink on port 3000
+
+TURN_HOST=turn.example.com TURN_SECRET=$(openssl rand -hex 32) \
+  docker compose --profile turn up -d                  # plus a coturn relay
+```
+
+Put it behind HTTPS. With your own TURN server and `STUN_URLS=none`, the browsers contact only your servers. The bundled coturn configuration refuses to relay into private address ranges.
+
+### Vercel
+
+Import the repository in Vercel, or run `vercel --prod`. [vercel.json](vercel.json) serves `client/` as static files and runs signaling as a Node function.
+
+Connect a Redis store (Vercel Marketplace → Upstash for Redis). Vercel can run several instances that do not share memory, so without Redis two people may occasionally fail to find the same room. Redis holds only room codes, random ids, ticket hashes and handshake messages, all of which expire. `/health` reports `sharedStore: true` when Redis is in use.
+
+The security headers are defined once in [server/headers.js](server/headers.js). After changing them, run `npm run sync:vercel` to regenerate `vercel.json`.
+
+## Testing
+
+```bash
+npm test                 # server, rooms, signaling, ICE config, transfer engine and crypto
+npm run test:e2e         # real multi-browser tests: files, chat, calls, screen sharing, privacy, PWA
+npm run audit:security   # security headers, CSP, endpoints and code checks
+```
+
+The browser tests need a local Chrome or Edge, or a path in `CHROME_PATH`. Set `BASE_URL` to test a deployment instead of a local server. CI runs all three suites on every push.
+
+## Project structure
 
 ```text
 DropLink/
+├── api/server.js          # Vercel function entry
 ├── client/
-│   ├── assets/        # Visual assets (logo, favicon)
-│   ├── css/           # Styling (design tokens)
-│   ├── js/            # WebRTC, encryption, transfers, chat, calls, diagnostics, privacy, i18n
-│   ├── sw.js          # Offline app shell (installable app)
-│   ├── manifest.webmanifest
-│   ├── index.html     # Landing page
-│   └── room.html      # Room interface
+│   ├── index.html         # Landing page
+│   ├── room.html          # Room interface
+│   ├── sw.js              # Offline app shell
+│   ├── css/style.css      # Design tokens and components
+│   └── js/
+│       ├── secure.js      # Key exchange and frame encryption
+│       ├── webrtc.js      # Peer connections, diagnostics, adaptive sending
+│       ├── transfer.js    # Chunked, resumable, verified transfers
+│       ├── files-ui.js    # Sending, receiving, review tray, offline queue
+│       ├── chat.js        # Chat, attachments, voice messages
+│       ├── media.js       # Calls and screen sharing
+│       ├── netdiag.js     # Connection diagnostics
+│       ├── privacy*.js    # Metadata checks, privacy dashboard, cleanup
+│       ├── ux.js          # Dialogs, shortcuts, notifications, PWA
+│       ├── i18n.js        # Translations
+│       └── room.js        # Room page controller
 ├── server/
-│   ├── rooms.js       # Room rules: invites, approval, lock
-│   ├── storage.js     # Memory or Redis backend
-│   ├── headers.js     # Security headers
-│   ├── ice.js         # STUN/TURN configuration served at /config
-│   ├── signaling.js   # WebSocket signaling logic
-│   └── server.js      # Express server entry point
-├── package.json       # Project metadata & dependencies
-└── LICENSE            # MIT License
+│   ├── server.js          # Express app and endpoints
+│   ├── signaling.js       # WebSocket signaling
+│   ├── rooms.js           # Invitations, approval, lock, permissions
+│   ├── storage.js         # Memory or Redis backend
+│   ├── headers.js         # Security headers
+│   └── ice.js             # STUN/TURN configuration
+├── scripts/               # Security audit, Vercel header sync
+├── test/                  # Unit, integration and browser tests
+├── Dockerfile, docker-compose.yml
+└── vercel.json
 ```
 
----
+## Contributing
 
-## 🤝 Contributing
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: fork the repository, create a branch, keep `npm test`, `npm run test:e2e` and `npm run audit:security` passing, and open a pull request.
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+## License
 
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
----
-
-## 📜 License
-
-Distributed under the MIT License. See `LICENSE` for more information.
-
----
-
-## 🌟 Acknowledgments
-
-- Inspired by the need for simple, private file sharing.
-- Built with vanilla technologies for maximum performance and compatibility.
+[MIT](LICENSE)
