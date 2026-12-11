@@ -18,10 +18,6 @@
       "destination": "/api/server"
     },
     {
-      "source": "/api/preview",
-      "destination": "/api/server"
-    },
-    {
       "source": "/room",
       "destination": "/room.html"
     }

@@ -39,11 +39,6 @@ test('static pages and health', async () => {
   assert.strictEqual(h.status, 'ok');
 });
 
-test('preview rejects bad urls', async () => {
-  assert.strictEqual((await fetch(base + '/api/preview?url=ftp://x')).status, 400);
-  assert.strictEqual((await fetch(base + '/api/preview?url=notaurl')).status, 400);
-});
-
 test('room create / join / signal / leave', async () => {
   const a = await client(), b = await client();
   a.sendJ({ type: 'create-room', username: '  Alice  ' });
@@ -127,21 +122,10 @@ test('switching rooms leaves the previous one', async () => {
   a.close(); b.close();
 });
 
-test('link preview refuses internal addresses (SSRF)', async () => {
-  const port = new URL(base).port;
-  for (const u of [
-    `http://127.0.0.1:${port}/`, `http://localhost:${port}/`, 'http://169.254.169.254/latest/meta-data/',
-    'http://10.0.0.1/', 'http://192.168.1.1/', `http://[::1]:${port}/`, `http://[::ffff:127.0.0.1]:${port}/`,
-    'http://0.0.0.0/', `http://user:pw@example.com/`,
-  ]) {
-    const r = await fetch(`${base}/api/preview?url=${encodeURIComponent(u)}`);
-    const body = r.status === 200 ? await r.json() : null;
-    assert.ok(r.status === 400 || body.title === null, `leaked ${u}: ${JSON.stringify(body)}`);
-  }
-});
-
 test('security headers are set', async () => {
   const r = await fetch(base + '/');
+  assert.match(r.headers.get('content-security-policy'), /script-src 'self';/);
+  assert.match(r.headers.get('strict-transport-security'), /max-age/);
   assert.strictEqual(r.headers.get('x-content-type-options'), 'nosniff');
   assert.strictEqual(r.headers.get('x-frame-options'), 'DENY');
   assert.strictEqual(r.headers.get('x-powered-by'), null);
