@@ -27,6 +27,11 @@ const pages = [];
 async function newPage(name) {
   const context = await browser.newContext({ acceptDownloads: true, permissions: ['clipboard-read', 'clipboard-write'] });
   const page = await context.newPage();
+  if (process.env.BASE_URL) {
+    // Requests to a remote host occasionally stall for 10-25 seconds; give them room.
+    page.setDefaultNavigationTimeout(90000);
+    page.setDefaultTimeout(60000);
+  }
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(e.message));
   page.on('console', (m) => /Content Security Policy/i.test(m.text()) && page.errors.push(m.text()));
