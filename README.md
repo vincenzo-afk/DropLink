@@ -4,11 +4,11 @@
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org/)
 [![WebRTC](https://img.shields.io/badge/WebRTC-P2P-blue.svg)](https://webrtc.org/)
 
-**DropLink** is a decentralized, zero-storage peer-to-peer sharing platform. Files, folders, links, and chat messages move **directly between browsers** over an encrypted WebRTC connection. The server only facilitates the initial handshake and never sees, stores, or touches a single byte of your data.
+**DropLink** is a decentralized, zero-storage peer-to-peer sharing platform. Files, folders, links, and chat messages move **directly between browsers** over an encrypted WebRTC connection. The server only facilitates the initial handshake and never sees or stores your files or messages.
 
 ## 🚀 Key Features
 
-- 🔒 **Zero Storage** — Nothing is written to disk or a database, ever.
+- 🔒 **Zero Storage** — The server stores no files or messages. Large received files are buffered in the receiver's own browser storage until discarded.
 - 🤝 **True Peer-to-Peer** — Transfers use WebRTC DataChannels, bypassing upload/download servers.
 - 🔐 **End-to-End Encrypted** — Every frame is encrypted with AES-256-GCM using keys only the two browsers hold.
 - ⏳ **Ephemeral Rooms** — Rooms exist only in memory and expire automatically after inactivity.
@@ -18,6 +18,30 @@
 - 🖼️ **Previews & Download All** — Image thumbnails, one-click ZIP of everything received, typing indicator.
 - 🔁 **Resilient** — Signaling reconnects automatically without interrupting transfers; refreshing keeps you in the room.
 - 🌓 **Adaptive UI** — Fully responsive, minimal interface with dark and light mode support.
+
+---
+
+## 📤 Transfers
+
+- **Choose recipients** for each file, instead of always sending to everyone.
+- **Accept or reject** each incoming file, or turn on auto-accept.
+- **Pause, resume, cancel and prioritize** without disconnecting. Incoming and outgoing queues are independent.
+- **Verified**: SHA-256 is checked after every transfer, and files you already received are marked as duplicates.
+- **Automatic retry** after a failed check or a dropped connection, resuming where possible.
+- **Large files** are streamed to disk-backed browser storage rather than held in memory. The practical limit is the receiver's free browser quota.
+- **Previews** for images, PDF, video and audio.
+- **Folders**: download only the files you tick, as a ZIP.
+- **Expiry**: discard received files after 5 minutes, 30 minutes or 1 hour.
+
+## 👥 Room Controls
+
+- The **owner** can lock the room, require approval, switch chat off, cap participants (2 to 16, default 8), set the room to expire, or destroy it.
+- **Per-person permissions** to send files, send messages and invite others.
+- **Guest links** admit someone without saving room credentials in their browser.
+- **Kick** removes a person. **Block** also revokes their invitation and refuses that browser.
+- **Private by default**: a room code alone cannot join a room; an invitation is required.
+- **Several rooms** at once, one per browser tab.
+- Each participant shows whether the connection is direct or relayed.
 
 ---
 
@@ -39,7 +63,7 @@ graph LR
 ```
 
 - **Signaling Server** (`server/`): A lightweight Express + WebSocket (`ws`) service that manages room codes and relays WebRTC handshake signals (SDP/ICE).
-- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (64KB) and encrypted with per-pair session keys.
+- **P2P Mesh** (`client/`): Vanilla JavaScript implementation that establishes direct `RTCPeerConnection` between all peers in a room. Data is chunked (16KB to 256KB, adapting to the link) and encrypted with per-pair session keys.
 
 ---
 
@@ -133,7 +157,9 @@ The signaling server is treated as untrusted. It sees room codes, random device 
 - **Trust in the website itself.** The server delivers the JavaScript, so a compromised host could ship altered code. Browser-based encryption cannot remove that.
 - **IP addresses.** Peer-to-peer connections reveal your IP address to the others in the room, and the STUN servers (Google) see it too.
 - **Passwords** are checked between browsers, not by the server. Someone holding the link could try to guess a weak password.
-- **No relay (TURN)**, so some restrictive networks cannot connect.
+- **No relay (TURN)**, so some restrictive networks cannot connect, and connections will show as direct.
+- **Send and chat permissions** are enforced by the receiving browsers, because the server never sees that traffic.
+- **Blocking** identifies a browser, not a person. Clearing site data or using another device gets past it, though the revoked invitation stays unusable.
 - This has not had an independent security review.
 
 ### Security audit mode
@@ -151,7 +177,7 @@ DropLink/
 ├── client/
 │   ├── assets/        # Visual assets (logo, favicon)
 │   ├── css/           # Styling (design tokens)
-│   ├── js/            # Core logic (WebRTC, Crypto, Chat)
+│   ├── js/            # WebRTC, encryption, transfers, chat, room UI
 │   ├── index.html     # Landing page
 │   └── room.html      # Room interface
 ├── server/
