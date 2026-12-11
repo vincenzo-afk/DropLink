@@ -185,4 +185,16 @@ Object.assign(RoomService.prototype, {
   },
 });
 
+Object.assign(RoomService.prototype, {
+  /** Deletes every credential at once; nothing about the room can be resumed. */
+  destroy(code, userId) {
+    return this.update(code, async (room) => {
+      if (room.owner !== userId) return { error: 'NOT_OWNER' };
+      room.destroyed = true;
+      await this.storage.del(code);
+      return { destroyed: true };
+    });
+  },
+});
+
 module.exports = { RoomService, generateRoomCode };
