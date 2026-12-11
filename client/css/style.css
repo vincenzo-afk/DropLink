@@ -655,3 +655,21 @@ button, input { font-family: inherit; }
   .input { font-size: 16px; } /* stops iOS zooming on focus */
   .input--code { font-size: 1.125rem; }
 }
+
+/* ---------- Security controls ---------- */
+
+.field { display: flex; flex-direction: column; gap: 6px; color: var(--text-secondary); font-size: 0.75rem; }
+.check { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 0.8125rem; cursor: pointer; }
+.check input { width: 14px; height: 14px; flex-shrink: 0; margin: 0; accent-color: var(--accent); }
+.button-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.button-pair .btn { padding: 0 8px; }
+.btn--danger { background: transparent; border-color: rgba(235, 87, 87, 0.45); color: var(--error); }
+.btn--danger:hover { background: rgba(235, 87, 87, 0.12); }
+
+.user-item { flex-wrap: wrap; }
+.user-item__name { flex: 1; min-width: 0; }
+.link-btn { padding: 0; border: 0; background: none; color: var(--link); font-size: 0.75rem; cursor: pointer; }
+.link-btn.is-verified { color: var(--success); }
+.safety { width: 100%; color: var(--text-secondary); font-size: 0.75rem; }
+.safety code { display: block; margin: 4px 0; color: var(--text-primary); font-family: var(--font-mono); }
+#requestList:empty { display: none; }
