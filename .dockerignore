@@ -1,0 +1,9 @@
+node_modules
+.git
+.github
+.vercel
+test
+scripts
+*.bundle
+*.log
+.env*

@@ -1,0 +1,42 @@
+# Self-hosted DropLink. Put it behind HTTPS (browsers need a secure origin for
+# WebRTC, calls and the installable app), e.g. with Caddy or nginx.
+#
+#   docker compose up -d                  # DropLink only
+#   docker compose --profile turn up -d   # DropLink plus a TURN relay for strict networks
+#
+# For the relay, set TURN_HOST to the server's public name or IP and TURN_SECRET
+# to a long random string (openssl rand -hex 32), and open ports 3478/udp+tcp and
+# 49160-49200/udp in the firewall.
+services:
+  droplink:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # STUN_URLS: "none"   # no third-party STUN; pair with your own TURN below
+      TURN_URLS: ${TURN_HOST:+turn:${TURN_HOST}:3478,turn:${TURN_HOST}:3478?transport=tcp}
+      TURN_SECRET: ${TURN_SECRET:-}
+      # REDIS_URL: redis://redis:6379   # only needed when running several instances
+
+  coturn:
+    image: coturn/coturn:4.6
+    profiles: ["turn"]
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --listening-port=3478
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?set TURN_SECRET}
+      - --realm=${TURN_HOST:?set TURN_HOST}
+      - --min-port=49160
+      - --max-port=49200
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
