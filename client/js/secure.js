@@ -74,4 +74,43 @@
   }
 
   Object.assign(Secure, { createEphemeral, deriveSessionKey });
+
+  // ---- Authenticated handshake ---------------------------------------------
+  const SIGNING = { name: 'ECDSA', namedCurve: 'P-256' };
+
+  async function createIdentity() {
+    const pair = await subtle.generateKey(SIGNING, false, ['sign', 'verify']);
+    return { privateKey: pair.privateKey, publicRaw: new Uint8Array(await subtle.exportKey('raw', pair.publicKey)) };
+  }
+
+  const transcript = (from, to, identityRaw, ephemeralRaw) =>
+    concat(encoder.encode(`droplink-hello|${from}|${to}|`), identityRaw, ephemeralRaw);
+
+  /**
+   * HMAC proves the sender holds the invite secret (and password), so a
+   * server that tampers with the WebRTC handshake cannot impersonate anyone.
+   * The signature proves ownership of the identity key.
+   */
+  async function createHello({ authKey, identity, ephemeral, from, to }) {
+    const data = transcript(from, to, identity.publicRaw, ephemeral.publicRaw);
+    return {
+      type: 'hello',
+      identity: toBase64Url(identity.publicRaw),
+      ephemeral: toBase64Url(ephemeral.publicRaw),
+      mac: toBase64Url(await subtle.sign('HMAC', authKey, data)),
+      signature: toBase64Url(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, identity.privateKey, data)),
+    };
+  }
+
+  async function verifyHello({ authKey, hello, from, to }) {
+    const identityRaw = fromBase64Url(hello.identity);
+    const ephemeralRaw = fromBase64Url(hello.ephemeral);
+    const data = transcript(from, to, identityRaw, ephemeralRaw);
+    if (!(await subtle.verify('HMAC', authKey, fromBase64Url(hello.mac), data))) return null;
+    const key = await subtle.importKey('raw', identityRaw, SIGNING, false, ['verify']);
+    const signed = await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromBase64Url(hello.signature), data);
+    return signed ? { identityRaw, ephemeralRaw } : null;
+  }
+
+  Object.assign(Secure, { createIdentity, createHello, verifyHello });
 })(typeof window === 'undefined' ? globalThis : window);
