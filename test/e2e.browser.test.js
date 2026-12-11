@@ -19,35 +19,40 @@ const executablePath = CANDIDATES.find((p) => fs.existsSync(p));
 
 process.env.PORT = '0';
 process.env.RESUME_GRACE_MS = '1500';
-let server, base, browser, alice, bob, code;
+let server, base, browser, alice, bob, link;
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'droplink-e2e-'));
+const pages = [];
+
+async function newPage(name) {
+  const context = await browser.newContext({ acceptDownloads: true, permissions: ['clipboard-read', 'clipboard-write'] });
+  const page = await context.newPage();
+  page.errors = [];
+  page.on('pageerror', (e) => page.errors.push(e.message));
+  page.on('console', (m) => /Content Security Policy/i.test(m.text()) && page.errors.push(m.text()));
+  page.on('dialog', (d) => d.accept());
+  await page.addInitScript((name) => {
+    if (name) localStorage.setItem('droplink:username', name);
+    // Record signaling sockets and everything sent to the server.
+    window.__sockets = [];
+    window.__sent = [];
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) { super(...args); window.__sockets.push(this); }
+      send(data) { window.__sent.push(data); super.send(data); }
+    };
+  }, name);
+  pages.push(page);
+  return page;
+}
 
 before(async () => {
   assert.ok(executablePath, 'No Chrome/Edge found; set CHROME_PATH');
-  ({ server } = require('../server/server'));
+  server = require('../server/server');
   await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
   base = `http://localhost:${server.address().port}`;
-  browser = await chromium.launch({
-    executablePath,
-    args: ['--disable-features=WebRtcHideLocalIpsWithMdns'],
-  });
-  const newPage = async () => {
-    const ctx = await browser.newContext({ acceptDownloads: true });
-    const p = await ctx.newPage();
-    p.errors = [];
-    p.on('pageerror', (e) => p.errors.push(e.message));
-    // Record signaling sockets so a test can cut one.
-    await p.addInitScript(() => {
-      window.__sockets = [];
-      window.WebSocket = class extends WebSocket {
-        constructor(...args) { super(...args); window.__sockets.push(this); }
-      };
-    });
-    return p;
-  };
-  alice = await newPage();
-  bob = await newPage();
+  browser = await chromium.launch({ executablePath, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  alice = await newPage('Alice');
+  bob = await newPage('Bob');
 });
 
 after(async () => {
@@ -66,24 +71,54 @@ async function download(page, locator) {
   return { name: dl.suggestedFilename(), buf: fs.readFileSync(await dl.path()) };
 }
 
-test('create and join a room, peers connect over WebRTC', async () => {
-  await alice.goto(`${base}/`);
-  await alice.fill('#usernameInput', 'Alice');
-  await alice.click('#createRoomBtn');
-  await alice.waitForFunction(() => /^DL-[A-Z0-9]{5}$/.test(document.getElementById('roomCodeValue').textContent));
-  code = await alice.textContent('#roomCodeValue');
-  assert.ok(await alice.$('#qrCode canvas, #qrCode img'), 'QR code rendered');
+/** The invitation currently shown as a QR code to the owner. */
+async function invitation(owner, previous) {
+  await owner.waitForFunction((p) => {
+    const url = document.getElementById('qrCode').dataset.invite;
+    return url && url !== p;
+  }, previous || null);
+  return owner.getAttribute('#qrCode', 'data-invite');
+}
 
+async function createRoom(page, password = '') {
+  await page.goto(`${base}/`);
+  await page.fill('#passwordInput', password);
+  await page.click('#createRoomBtn');
+  return invitation(page);
+}
+
+const count = (page, n) =>
+  page.waitForFunction((n) => document.getElementById('userCount').textContent === String(n), n, { timeout: 20000 });
+
+test('create a room and join it with an invitation link', async () => {
+  link = await createRoom(alice);
+  assert.match(link, /room\.html#r=DL-\w{5}&k=[\w-]{22}&t=[\w-]{22}$/);
   await bob.goto(`${base}/`);
-  await bob.fill('#usernameInput', 'Bob');
   await bob.click('#joinRoomBtn');
-  await bob.fill('#joinCodeInput', code.slice(3).toLowerCase());
-  await bob.press('#joinCodeInput', 'Enter');
-  await bob.waitForURL(/room\.html/);
-
+  await bob.fill('#joinLinkInput', link);
+  await bob.press('#joinLinkInput', 'Enter');
   await connectedPeers(alice, 2);
   await connectedPeers(bob, 2);
   assert.match(await alice.textContent('#userList'), /Bob/);
+  assert.strictEqual(new URL(bob.url()).hash, '', 'secret removed from the address bar');
+});
+
+test('the server never receives the secret, names or password', async () => {
+  const secret = new URLSearchParams(link.split('#')[1]).get('k');
+  const sent = (await Promise.all([alice, bob].map((p) => p.evaluate(() => window.__sent.join('\n'))))).join('\n');
+  assert.ok(sent.includes('join-room'));
+  for (const forbidden of [secret, 'Alice', 'Bob']) assert.ok(!sent.includes(forbidden), `server saw ${forbidden}`);
+});
+
+test('both peers see the same safety number', async () => {
+  const numbers = [];
+  for (const page of [alice, bob]) {
+    await page.click('.verify-btn');
+    numbers.push(await page.textContent('.safety code'));
+    await page.click('.safety .link-btn');
+    await page.locator('.verify-btn.is-verified').waitFor();
+  }
+  assert.strictEqual(numbers[0], numbers[1]);
 });
 
 test('chat is delivered and HTML is not executed', async () => {
@@ -96,6 +131,7 @@ test('chat is delivered and HTML is not executed', async () => {
   assert.strictEqual(await bob.evaluate(() => window.__pwned), undefined);
   assert.strictEqual(await bob.$$eval('.chat-bubble--remote img', (n) => n.length), 0);
   assert.strictEqual(await bob.getAttribute('.chat-bubble--remote a', 'href'), 'https://example.com');
+  assert.strictEqual(await bob.$$eval('.chat-link-preview', (n) => n.length), 0);
 });
 
 test('file transfer is byte-identical (several sizes)', async () => {
@@ -127,12 +163,27 @@ test('folder transfer is reconstructed into a ZIP', async () => {
   assert.ok(s.includes('myfolder/a.txt') && s.includes('myfolder/sub/b.txt'), 'zip entries present');
 });
 
+test('keys rotate and traffic keeps flowing', async () => {
+  await alice.click('#rotateBtn');
+  for (const page of [alice, bob]) await page.waitForSelector('body[data-key-epoch="1"]');
+  for (const [from, to, text] of [[alice, bob, 'after rotation A'], [bob, alice, 'after rotation B']]) {
+    await from.fill('#chatInput', text);
+    await from.press('#chatInput', 'Enter');
+    await to.locator('.chat-bubble--remote', { hasText: text }).waitFor();
+  }
+});
+
+test('hiding file names renames outgoing files', async () => {
+  await alice.check('#scrubToggle');
+  await alice.setInputFiles('#fileInput', { name: 'salary-2026.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+  await bob.locator('.received-item', { hasText: /file-\d+\.txt/ }).waitFor();
+  assert.doesNotMatch(await bob.textContent('#receivedList'), /salary/);
+  await alice.uncheck('#scrubToggle');
+});
+
 test('three-peer mesh: everyone connects and a file reaches all peers', async () => {
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  const carol = await ctx.newPage();
-  carol.errors = [];
-  carol.on('pageerror', (e) => carol.errors.push(e.message));
-  await carol.goto(`${base}/room.html?action=join&code=${code}&username=Carol`);
+  const carol = await newPage('Carol');
+  await carol.goto(link);
   for (const p of [alice, bob, carol]) await connectedPeers(p, 3);
 
   const buf = crypto.randomBytes(512 * 1024);
@@ -148,8 +199,7 @@ test('three-peer mesh: everyone connects and a file reaches all peers', async ()
   for (const p of [alice, bob]) {
     await p.locator('.chat-bubble--remote', { hasText: 'hello from carol' }).locator('.chat-bubble__author', { hasText: 'Carol' }).waitFor();
   }
-  assert.deepStrictEqual(carol.errors, []);
-  await ctx.close();
+  await carol.context().close();
   await alice.waitForFunction(() => document.getElementById('userCount').textContent === '2', null, { timeout: 10000 });
 });
 
@@ -180,18 +230,79 @@ test('signaling reconnects without dropping the peer-to-peer link', async () => 
   assert.strictEqual(await bob.evaluate(() => window.__sockets.length), 2);
 });
 
-test('refreshing the page returns to the same room', async () => {
-  await alice.reload();
-  await alice.waitForFunction((c) => document.getElementById('roomCodeValue').textContent === c, code);
+test('refreshing the page rejoins the same room', async () => {
+  const code = await alice.textContent('#roomCodeValue');
+  await bob.reload();
   await connectedPeers(alice, 2);
+  await connectedPeers(bob, 2);
+  assert.strictEqual(await bob.textContent('#roomCodeValue'), code);
+});
+
+test('a locked room refuses new devices', async () => {
+  await alice.check('#lockToggle');
+  const dave = await newPage('Dave');
+  await dave.goto(link);
+  await dave.locator('#statusText', { hasText: 'locked' }).waitFor();
+  await alice.uncheck('#lockToggle');
+  await count(alice, 2);
+});
+
+test('one-time links work once', async () => {
+  const before = await alice.getAttribute('#qrCode', 'data-invite');
+  await alice.check('#inviteOnce');
+  const once = await invitation(alice, before);
+  const first = await newPage('Erin');
+  await first.goto(once);
+  await connectedPeers(first, 3);
+  const second = await newPage('Frank');
+  await second.goto(once);
+  await second.locator('#statusText', { hasText: 'already used' }).waitFor();
+  await first.click('#leaveRoomBtn');
+  await count(alice, 2);
+  await alice.uncheck('#inviteOnce');
+});
+
+test('approval: nothing connects until the owner accepts', async () => {
+  const before = await alice.getAttribute('#qrCode', 'data-invite');
+  await alice.check('#approvalToggle');
+  await alice.click('#newInviteBtn');
+  const gated = await invitation(alice, before);
+  const gina = await newPage('Gina');
+  await gina.goto(gated);
+  await gina.locator('#statusText', { hasText: 'Waiting for approval' }).waitFor();
+  await alice.locator('#requestList', { hasText: 'Gina wants to join' }).waitFor();
+  assert.strictEqual(await gina.locator('.user-item').count(), 0);
+  await alice.click('#requestList >> text=Approve');
+  await connectedPeers(gina, 3);
+  await gina.click('#leaveRoomBtn');
+  await count(alice, 2);
+  await alice.uncheck('#approvalToggle');
+});
+
+test('destroying the room ejects everyone and wipes the session', async () => {
+  await alice.click('#destroyBtn');
+  await bob.waitForURL(/index\.html/, { timeout: 10000 });
+  await alice.waitForURL(/index\.html/);
+  assert.strictEqual(await bob.evaluate(() => sessionStorage.getItem('droplink:session')), null);
+});
+
+test('password rooms: wrong password shares nothing, right one connects', async () => {
+  const protectedLink = await createRoom(alice, 'correct horse');
+  const wrong = await newPage('Mallory');
+  await wrong.goto(protectedLink);
+  await wrong.fill('#gatePassword', 'battery staple');
+  await wrong.press('#gatePassword', 'Enter');
+  await alice.locator('.toast', { hasText: 'failed verification' }).first().waitFor({ timeout: 20000 });
+  assert.strictEqual(await alice.locator('.verify-btn').count(), 0);
+  await wrong.context().close();
+  await count(alice, 1);
+
+  await bob.goto(protectedLink);
+  await bob.fill('#gatePassword', 'correct horse');
+  await bob.press('#gatePassword', 'Enter');
   await connectedPeers(bob, 2);
 });
 
-test('leaving updates the other peer', async () => {
-  await bob.click('#leaveRoomBtn');
-  await alice.waitForFunction(() => document.getElementById('userCount').textContent === '1', null, { timeout: 10000 });
-});
-
-test('no uncaught page errors', () => {
-  assert.deepStrictEqual([...alice.errors, ...bob.errors], []);
+test('no page errors or CSP violations anywhere', () => {
+  assert.deepStrictEqual(pages.flatMap((p) => p.errors), []);
 });
