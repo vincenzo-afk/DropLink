@@ -19,6 +19,27 @@
     let mic = null; // MediaStream while in the call
     let screen = null; // MediaStream while sharing
     let muted = false;
+    const offers = new Map(); // peerId -> recent offer times, to stop renegotiation floods
+
+    /**
+     * Another browser only reaches our speakers while we are in the call with it,
+     * and only shows a screen it has announced. Anything else it sends is held silently.
+     */
+    function applyGates() {
+      sessions.forEach((s, peerId) => {
+        if (s.audio) s.audio.muted = !(mic && members.has(peerId));
+        if (s.remoteVideo && sharers.has(peerId) && !s.video) showTile(peerId, s, s.remoteVideo);
+        if (s.video && !sharers.has(peerId)) hideTile(s);
+      });
+    }
+
+    function tooManyOffers(peerId) {
+      const now = Date.now();
+      const times = (offers.get(peerId) || []).filter((t) => now - t < 10000);
+      times.push(now);
+      offers.set(peerId, times);
+      return times.length > 20;
+    }
 
     const send = (peerId, msg) => link().send(peerId, msg);
     const broadcast = (msg) => link().broadcast(msg);
@@ -53,13 +74,17 @@
           s.audio.srcObject = stream;
           $('callAudio').append(s.audio);
         } else {
-          showTile(peerId, s, stream);
+          s.remoteVideo = stream;
         }
+        applyGates();
         stream.onremovetrack = () => {
           if (track.kind === 'audio') {
             s.audio?.remove();
             s.audio = null;
-          } else hideTile(s);
+          } else {
+            s.remoteVideo = null;
+            hideTile(s);
+          }
         };
         track.onended = stream.onremovetrack;
       };
@@ -145,9 +170,14 @@
           }
           break;
         case 'call-sdp': {
-          const s = session(peerId);
           const description = msg.description;
-          if (!description || !['offer', 'answer'].includes(description.type)) return;
+          if (!description || !['offer', 'answer'].includes(description.type) || typeof description.sdp !== 'string') return;
+          if (description.sdp.length > 100000) return;
+          if (description.type === 'offer') {
+            // Only negotiate with someone we are in a call with, who is sharing a screen, or already linked.
+            if (!(mic || sharers.has(peerId) || sessions.has(peerId)) || tooManyOffers(peerId)) return;
+          } else if (!sessions.has(peerId)) return;
+          const s = session(peerId);
           const collision = description.type === 'offer' && (s.makingOffer || s.pc.signalingState !== 'stable');
           s.ignoreOffer = !s.polite && collision;
           if (s.ignoreOffer) return;
@@ -171,6 +201,7 @@
         default:
           return;
       }
+      applyGates();
       onChange();
       render();
     }
@@ -186,6 +217,7 @@
       muted = false;
       broadcast({ type: 'call-join' });
       members.forEach(sync);
+      applyGates();
       render();
       onChange();
     }
@@ -196,6 +228,7 @@
       mic.getTracks().forEach((t) => t.stop());
       mic = null;
       sessions.forEach((s, peerId) => sync(peerId));
+      applyGates();
       render();
       onChange();
     }
@@ -249,6 +282,7 @@
       }
       members.delete(peerId);
       sharers.delete(peerId);
+      offers.delete(peerId);
       render();
       onChange();
     }

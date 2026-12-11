@@ -505,7 +505,13 @@
     webrtcManager.addEventListener('typing', (e) => mayHear(e.detail.peerId) && showTyping(e.detail.username));
 
     webrtcManager.addEventListener('chat-event', (e) => chat.handle(e.detail.peerId, e.detail.username, e.detail.msg));
-    webrtcManager.addEventListener('call-event', (e) => media.handle(e.detail.peerId, e.detail.msg).catch((err) => console.warn('DropLink:', err)));
+    webrtcManager.addEventListener('call-event', (e) => {
+      const { peerId, msg } = e.detail;
+      // Someone whose chat is switched off cannot start calls or show a screen either; leaving is always allowed.
+      const stopping = msg.type === 'call-leave' || (msg.type === 'call-screen' && !msg.on);
+      if (!mayHear(peerId) && !stopping) return;
+      media.handle(peerId, msg).catch((err) => console.warn('DropLink:', err));
+    });
 
   }
 
