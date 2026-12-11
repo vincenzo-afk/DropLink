@@ -52,4 +52,69 @@ function memoryStorage() {
   };
 }
 
-module.exports = { memoryStorage };
+function redisStorage(redis) {
+  const subscriber = redis.duplicate();
+  const handlers = new Map();
+  const key = (code) => `dl:v2:room:${code}`;
+  const channel = (code) => `dl:v2:events:${code}`;
+  const report = (err) => console.error('DropLink: redis', err.message);
+  redis.on('error', report);
+  subscriber.on('error', report);
+  subscriber.on('message', (name, raw) => {
+    (handlers.get(name) || []).forEach((handler) => handler(JSON.parse(raw)));
+  });
+
+  return {
+    shared: true,
+    async get(code) {
+      const raw = await redis.get(key(code));
+      return raw ? JSON.parse(raw) : null;
+    },
+    async set(code, room, ttlSeconds) {
+      await redis.set(key(code), JSON.stringify(room), 'EX', ttlSeconds);
+    },
+    async del(code) {
+      await redis.del(key(code));
+    },
+    // Short distributed lock, so a one-time invite cannot be used twice.
+    async lock(code, task) {
+      const name = `dl:v2:lock:${code}`;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await redis.set(name, '1', 'PX', 5000, 'NX')) {
+          try {
+            return await task();
+          } finally {
+            await redis.del(name);
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      throw new Error('room busy');
+    },
+    sweep() {},
+    count: () => undefined,
+    publish: (code, envelope) => redis.publish(channel(code), JSON.stringify(envelope)),
+    async subscribe(code, handler) {
+      const name = channel(code);
+      if (!handlers.has(name)) handlers.set(name, new Set());
+      handlers.get(name).add(handler);
+      await subscriber.subscribe(name);
+      return async () => {
+        const set = handlers.get(name);
+        if (set && set.delete(handler) && !set.size) {
+          handlers.delete(name);
+          await subscriber.unsubscribe(name);
+        }
+      };
+    },
+  };
+}
+
+function createStorage() {
+  const url = process.env.REDIS_URL || process.env.KV_URL;
+  if (!url) return memoryStorage();
+  const Redis = require('ioredis');
+  return redisStorage(new Redis(url));
+}
+
+module.exports = { memoryStorage, redisStorage, createStorage };
