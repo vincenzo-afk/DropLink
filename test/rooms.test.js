@@ -48,7 +48,7 @@ for (const [name, make] of Object.entries(backends)) {
     for (const call of [
       rooms.decide(code, guest.userId, guest.userId, true),
       rooms.setPolicy(code, guest.userId, { approval: false }),
-      rooms.createInvite(code, guest.userId),
+      rooms.setPermissions(code, guest.userId, owner.userId),
       rooms.destroy(code, guest.userId),
     ]) assert.strictEqual((await call).error, 'NOT_OWNER');
     assert.strictEqual((await rooms.decide(code, owner.userId, guest.userId, true)).approved, true);
@@ -69,3 +69,35 @@ for (const [name, make] of Object.entries(backends)) {
     assert.deepStrictEqual([result.ownerChanged, result.owner], [true, guest.userId]);
   });
 }
+
+test('permissions, kick, block, guests, limits and lifetime', async (t) => {
+  const rooms = new RoomService(memoryStorage());
+  const owner = await rooms.create('owner-device');
+  const code = owner.roomCode;
+  const ticket = (await rooms.createInvite(code, owner.userId, {})).ticket;
+  const guestTicket = (await rooms.createInvite(code, owner.userId, { guest: true })).ticket;
+
+  const bob = await rooms.join(code, ticket, '', 'bob-device');
+  assert.strictEqual((await rooms.createInvite(code, bob.userId, {})).error, 'NOT_ALLOWED');
+  assert.strictEqual((await rooms.setPermissions(code, bob.userId, owner.userId, { send: false })).error, 'NOT_OWNER');
+  await rooms.setPermissions(code, owner.userId, bob.userId, { invite: true, chat: false });
+  assert.ok((await rooms.createInvite(code, bob.userId, {})).ticket);
+
+  const guest = await rooms.join(code, guestTicket, '', 'guest-device');
+  assert.strictEqual(guest.guest, true);
+  assert.strictEqual((await rooms.setPermissions(code, owner.userId, guest.userId, { invite: true })).perms.invite, false);
+
+  await rooms.setPolicy(code, owner.userId, { maxParticipants: 3, chat: false });
+  assert.strictEqual((await rooms.join(code, ticket, '', 'x')).error, 'ROOM_FULL');
+
+  await rooms.kick(code, owner.userId, bob.userId, true);
+  assert.strictEqual((await rooms.resume(code, bob.userId, bob.token)).error, 'RESUME_FAILED');
+  assert.strictEqual((await rooms.join(code, ticket, '', 'other-device')).error, 'INVITE_INVALID', 'invite revoked');
+  assert.strictEqual((await rooms.join(code, guestTicket, '', 'bob-device')).error, 'BLOCKED', 'device blocked');
+
+  const { policy } = await rooms.setPolicy(code, owner.userId, { lifetimeSeconds: 60 });
+  assert.ok(policy.expiresAt > Date.now());
+  const later = Date.now() + 61000;
+  t.mock.method(Date, 'now', () => later);
+  assert.strictEqual((await rooms.resume(code, owner.userId, owner.token)).error, 'ROOM_NOT_FOUND');
+});

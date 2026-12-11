@@ -21,6 +21,9 @@ const MESSAGES = {
   RATE_LIMITED: 'Too many failed attempts. Wait a minute and try again.',
   RESUME_FAILED: 'This room session has expired.',
   NOT_OWNER: 'Only the room owner can do that.',
+  NOT_ALLOWED: 'You don\u2019t have permission to do that.',
+  BLOCKED: 'You were blocked from this room.',
+  ROOM_FULL: 'This room is full.',
 };
 
 function send(ws, payload) {
@@ -58,12 +61,24 @@ function attachSignaling(wss, options = {}) {
 
   async function detach(ws) {
     const { roomCode, userId, conn, unsubscribe } = ws;
+    clearTimeout(ws.expiry);
     Object.assign(ws, { roomCode: null, userId: null, conn: null, unsubscribe: null, pending: false });
     if (unsubscribe) await unsubscribe();
     return { roomCode, userId, conn };
   }
 
-  async function attach(ws, roomCode, userId, conn, pending) {
+  /** Each connection enforces the room's lifetime, whichever instance it is on. */
+  function scheduleExpiry(ws, policy) {
+    clearTimeout(ws.expiry);
+    if (!policy || !policy.expiresAt) return;
+    ws.expiry = setTimeout(() => {
+      send(ws, { type: 'room-destroyed', reason: 'expired' });
+      detach(ws).catch(log);
+    }, Math.max(0, policy.expiresAt - Date.now()));
+    ws.expiry.unref();
+  }
+
+  async function attach(ws, roomCode, userId, conn, pending, policy) {
     await detach(ws);
     Object.assign(ws, { roomCode, userId, conn, pending });
     ws.unsubscribe = await storage.subscribe(roomCode, ({ to, except, payload }) => {
@@ -71,8 +86,11 @@ function attachSignaling(wss, options = {}) {
       if (except && except === ws.userId) return;
       if (payload.type === 'approved') ws.pending = false;
       send(ws, payload);
+      if (payload.policy) scheduleExpiry(ws, payload.policy);
+      if (payload.type === 'kicked') return detach(ws).catch(log);
       if (payload.type === 'room-destroyed' || payload.type === 'denied') detach(ws).catch(log);
     });
+    scheduleExpiry(ws, policy);
   }
 
   async function announceDeparture(roomCode, userId, conn) {
@@ -102,11 +120,12 @@ function attachSignaling(wss, options = {}) {
   };
 
   const handlers = {
-    async 'create-room'(ws) {
+    async 'create-room'(ws, msg) {
       await leaveNow(ws);
-      const { roomCode, userId, token, conn } = await rooms.create();
+      const { roomCode, userId, token, conn, policy } = await rooms.create(msg.device);
       await attach(ws, roomCode, userId, conn, false);
-      send(ws, { type: 'room-created', roomCode, userId, token, owner: userId, peers: [], policy: { locked: false, approval: false } });
+      const roster = { [userId]: { perms: { send: true, chat: true, invite: true }, guest: false } };
+      send(ws, { type: 'room-created', roomCode, userId, token, owner: userId, peers: [], policy, roster });
     },
 
     async 'join-room'(ws, msg) {
@@ -114,20 +133,20 @@ function attachSignaling(wss, options = {}) {
       if (isRateLimited(ws.address)) return fail(ws, 'RATE_LIMITED');
       const roomCode = typeof msg.roomCode === 'string' ? msg.roomCode.trim().toUpperCase() : '';
       const result = ROOM_CODE_PATTERN.test(roomCode)
-        ? await rooms.join(roomCode, msg.ticket, msg.intro)
+        ? await rooms.join(roomCode, msg.ticket, msg.intro, msg.device)
         : { error: 'INVITE_INVALID' };
       if (result.error) {
-        recordFailedJoin(ws.address);
+        if (result.error !== 'ROOM_FULL') recordFailedJoin(ws.address);
         return fail(ws, result.error);
       }
-      const { userId, token, conn, owner, pending, peers, policy } = result;
-      await attach(ws, roomCode, userId, conn, Boolean(pending));
+      const { userId, token, conn, owner, pending, peers, policy, roster, guest } = result;
+      await attach(ws, roomCode, userId, conn, Boolean(pending), policy);
       if (pending) {
         send(ws, { type: 'waiting-approval', roomCode, userId, token });
         return direct(roomCode, owner, { type: 'join-request', userId, intro: String(msg.intro || '').slice(0, 600) });
       }
-      send(ws, { type: 'room-joined', roomCode, userId, token, owner, peers, policy });
-      await broadcast(roomCode, { type: 'peer-joined', userId }, userId);
+      send(ws, { type: 'room-joined', roomCode, userId, token, owner, peers, policy, roster, guest });
+      await broadcast(roomCode, { type: 'peer-joined', userId, member: roster[userId] }, userId);
     },
 
     async resume(ws, msg) {
@@ -135,9 +154,9 @@ function attachSignaling(wss, options = {}) {
       if (![roomCode, userId, token].every((v) => typeof v === 'string')) return fail(ws, 'RESUME_FAILED');
       const result = await rooms.resume(roomCode, userId, token);
       if (result.error) return fail(ws, 'RESUME_FAILED');
-      const { conn, pending, owner, policy, peers, requests } = result;
-      await attach(ws, roomCode, userId, conn, pending);
-      send(ws, { type: pending ? 'waiting-approval' : 'resumed', roomCode, userId, token, owner, policy, peers, requests });
+      const { conn, pending, owner, policy, peers, requests, roster } = result;
+      await attach(ws, roomCode, userId, conn, pending, policy);
+      send(ws, { type: pending ? 'waiting-approval' : 'resumed', roomCode, userId, token, owner, policy, peers, requests, roster });
       // The page reloaded: peers must discard the old link and expect a new one.
       if (fresh && !pending) await broadcast(roomCode, { type: 'peer-reset', userId }, userId);
     },
@@ -165,9 +184,26 @@ function attachSignaling(wss, options = {}) {
       const result = await rooms.decide(ws.roomCode, ws.userId, msg.userId, msg.approve === true);
       if (refused(ws, result)) return;
       if (!result.approved) return direct(ws.roomCode, msg.userId, { type: 'denied' });
-      const { peers, owner, policy } = result;
-      await direct(ws.roomCode, msg.userId, { type: 'approved', peers, owner, policy });
-      await broadcast(ws.roomCode, { type: 'peer-joined', userId: msg.userId }, msg.userId);
+      const { peers, owner, policy, roster, guest } = result;
+      await direct(ws.roomCode, msg.userId, { type: 'approved', peers, owner, policy, roster, guest });
+      await broadcast(ws.roomCode, { type: 'peer-joined', userId: msg.userId, member: roster[msg.userId] }, msg.userId);
+    },
+
+    async 'set-permissions'(ws, msg) {
+      if (!ws.roomCode || typeof msg.userId !== 'string') return;
+      const result = await rooms.setPermissions(ws.roomCode, ws.userId, msg.userId, msg.perms);
+      if (!refused(ws, result)) {
+        await broadcast(ws.roomCode, { type: 'permissions', userId: msg.userId, perms: result.perms });
+      }
+    },
+
+    async kick(ws, msg) {
+      if (!ws.roomCode || typeof msg.userId !== 'string') return;
+      const { roomCode, userId } = ws;
+      const result = await rooms.kick(roomCode, userId, msg.userId, msg.block === true);
+      if (refused(ws, result)) return;
+      await direct(roomCode, msg.userId, { type: 'kicked', blocked: msg.block === true });
+      await broadcast(roomCode, { type: 'peer-left', userId: msg.userId, kicked: true }, msg.userId);
     },
 
     async 'destroy-room'(ws) {
