@@ -49,4 +49,29 @@
   }
 
   Object.assign(Secure, { deriveRoomAuthKey });
+
+  // ---- Ephemeral key agreement (forward secrecy) ---------------------------
+  const CURVE = { name: 'ECDH', namedCurve: 'P-256' };
+
+  /** A fresh key pair for one session or one rotation; never stored. */
+  async function createEphemeral() {
+    const pair = await subtle.generateKey(CURVE, false, ['deriveBits']);
+    return { privateKey: pair.privateKey, publicRaw: new Uint8Array(await subtle.exportKey('raw', pair.publicKey)) };
+  }
+
+  /** Both peers derive the same AES key; `context` binds it to this pair. */
+  async function deriveSessionKey(privateKey, peerPublicRaw, context) {
+    const peerKey = await subtle.importKey('raw', peerPublicRaw, CURVE, false, []);
+    const shared = await subtle.deriveBits({ name: 'ECDH', public: peerKey }, privateKey, 256);
+    const base = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+    return subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('droplink-session-v2'), info: encoder.encode(context) },
+      base,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  Object.assign(Secure, { createEphemeral, deriveSessionKey });
 })(typeof window === 'undefined' ? globalThis : window);
