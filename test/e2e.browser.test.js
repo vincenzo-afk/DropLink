@@ -1,5 +1,5 @@
 // Browser end-to-end tests: two real Chrome sessions talk over WebRTC.
-// Run: npm run test:e2e   (needs a local Chrome or Edge; set CHROME_PATH to override)
+// Set BASE_URL to test a deployment. Run: npm run test:e2e   (needs a local Chrome or Edge; set CHROME_PATH to override)
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
@@ -47,9 +47,13 @@ async function newPage(name) {
 
 before(async () => {
   assert.ok(executablePath, 'No Chrome/Edge found; set CHROME_PATH');
-  server = require('../server/server');
-  await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
-  base = `http://localhost:${server.address().port}`;
+  if (process.env.BASE_URL) {
+    base = process.env.BASE_URL.replace(/\/$/, '');
+  } else {
+    server = require('../server/server');
+    await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
+    base = `http://localhost:${server.address().port}`;
+  }
   browser = await chromium.launch({ executablePath, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
   alice = await newPage('Alice');
   bob = await newPage('Bob');
@@ -57,7 +61,7 @@ before(async () => {
 
 after(async () => {
   if (browser) await browser.close();
-  server.close();
+  if (server) server.close();
   fs.rmSync(tmp, { recursive: true, force: true });
   setTimeout(() => process.exit(0), 50).unref();
 });
