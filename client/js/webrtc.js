@@ -8,20 +8,54 @@
  *
  * Events: 'peer-connected' {peerId, username, safety}, 'peer-disconnected',
  * 'peer-rejected', 'peer-rekeyed', 'peer-status', 'typing', 'chat-message',
- * 'file-message' and 'bytes' (both consumed by transfer.js).
+ * 'file-message' and 'bytes' (both consumed by transfer.js), 'chat-event',
+ * 'call-event' and 'peer-failed' {peerId, reason}.
  */
 
 const MAX_MESSAGE = 256 * 1024; // upper bound, if both browsers allow it
 const FRAME_OVERHEAD = 30; // epoch, IV, kind, GCM tag
 const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024; // pause sending above 4MB queued
 
-const ICE_SERVERS = [
+const MIN_BUFFERED_AMOUNT = 1 * 1024 * 1024;
+
+// Replaced by the server's /config answer (which may add TURN) before any peer connects.
+let ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
+const hasRelay = () => ICE_SERVERS.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
+
+/** Plain-language reason a connection failed, from what ICE saw. */
+function explainFailure(diag) {
+  const local = diag.local;
+  const remote = diag.remote;
+  if (!navigator.onLine) return 'This device is offline.';
+  if (!local.size) return 'This browser gathered no network candidates. A firewall, VPN or browser setting may be blocking WebRTC.';
+  if (!remote.size) return 'No network details arrived from the other person. Their browser may block WebRTC, or they left.';
+  if (!local.has('srflx') && !local.has('relay')) {
+    return hasRelay()
+      ? 'Could not reach the STUN or TURN servers from this network; UDP may be blocked.'
+      : 'Could not reach the STUN servers (UDP may be blocked), and no relay (TURN) server is configured.';
+  }
+  if (!hasRelay()) return 'Both networks block a direct path (strict NAT or firewall). A relay (TURN) server would be needed; none is configured.';
+  return 'Direct and relayed paths both failed. The relay may be unreachable from one of the networks.';
+}
+
 class WebRTCManager extends EventTarget {
   /** `credentials` = { authKey, identity } and never leaves the browser. */
+  static setIceServers(servers) {
+    if (Array.isArray(servers)) ICE_SERVERS = servers;
+  }
+
+  static get iceServers() {
+    return ICE_SERVERS;
+  }
+
+  static get relayAvailable() {
+    return hasRelay();
+  }
+
   constructor(socket, localUserId, localUsername, credentials) {
     super();
     this.socket = socket;
@@ -37,10 +71,11 @@ class WebRTCManager extends EventTarget {
   // Connection lifecycle
   // ---------------------------------------------------------------------
 
-  connectToPeer(peerId, username, isInitiator) {
+  connectToPeer(peerId, username, isInitiator, { relay = false } = {}) {
     if (this.peers.has(peerId)) return this.peers.get(peerId);
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    // relay: fallback after a failed direct attempt; forces traffic through TURN.
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceTransportPolicy: relay && hasRelay() ? 'relay' : 'all' });
 
     const peer = {
       pc,
@@ -54,17 +89,25 @@ class WebRTCManager extends EventTarget {
       rekey: null,
       outbox: Promise.resolve(),
       pendingCandidates: [],
+      bufferLimit: MAX_BUFFERED_AMOUNT,
+      relayOnly: relay && hasRelay(),
+      diag: { local: new Set(), remote: new Set(), ipv6: false, since: Date.now() },
     };
     this.peers.set(peerId, peer);
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
+        if (event.candidate.type) peer.diag.local.add(event.candidate.type);
+        if ((event.candidate.address || '').includes(':')) peer.diag.ipv6 = true;
         this._sendSignal(peerId, { type: 'ice-candidate', candidate: event.candidate });
       }
     };
 
     pc.onconnectionstatechange = () => {
       this._emit('peer-status', { peerId, state: pc.connectionState });
+      if (pc.connectionState === 'failed') {
+        this._emit('peer-failed', { peerId, reason: explainFailure(peer.diag), relayTried: peer.relayOnly });
+      }
       if (['failed', 'closed'].includes(pc.connectionState)) {
         this._teardownPeer(peerId);
       }
@@ -119,6 +162,8 @@ class WebRTCManager extends EventTarget {
       await peer.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
       await this._flushPendingCandidates(peer);
     } else if (data.type === 'ice-candidate' && data.candidate) {
+      const type = / typ (\w+)/.exec(data.candidate.candidate || '');
+      if (type) peer.diag.remote.add(type[1]);
       if (peer.pc.remoteDescription) {
         try {
           await peer.pc.addIceCandidate(new RTCIceCandidate(data.candidate));
@@ -151,10 +196,13 @@ class WebRTCManager extends EventTarget {
   // Chat
   // ---------------------------------------------------------------------
 
-  async sendChat(text) {
-    const timestamp = Date.now();
-    await this._broadcast({ type: 'chat', timestamp, text });
-    return { timestamp };
+  /** Send one message to every connected peer (or the ids given). */
+  broadcast(message, peerIds = null) {
+    return Promise.all(
+      Array.from(this.peers.entries())
+        .filter(([id, peer]) => peer.connected && (!peerIds || peerIds.includes(id)))
+        .map(([, peer]) => this._send(peer, message))
+    );
   }
 
   sendTyping() {
@@ -235,8 +283,16 @@ class WebRTCManager extends EventTarget {
   async sendBytes(peerId, bytes) {
     const peer = this.peers.get(peerId);
     if (!peer || !peer.connected) return;
-    if (peer.dc.bufferedAmount > MAX_BUFFERED_AMOUNT) await this._waitForBufferedAmountLow(peer.dc);
+    if (peer.dc.bufferedAmount > peer.bufferLimit) await this._waitForBufferedAmountLow(peer.dc);
     await this._send(peer, bytes);
+  }
+
+  /** Like send(), but waits while the channel is congested (large chat attachments). */
+  async sendPaced(peerId, message) {
+    const peer = this.peers.get(peerId);
+    if (!peer || !peer.connected) return;
+    if (peer.dc.bufferedAmount > peer.bufferLimit) await this._waitForBufferedAmountLow(peer.dc);
+    await this._send(peer, message);
   }
 
   maxPayload(peerId) {
@@ -266,6 +322,62 @@ class WebRTCManager extends EventTarget {
     const types = [pair.localCandidateId, pair.remoteCandidateId].map((id) => stats.get(id)?.candidateType);
     if (types.includes('relay')) return 'relay';
     return types.every((t) => t === 'host') ? 'local' : 'direct';
+  }
+
+  /**
+   * Connection details for diagnostics: ICE state, candidate types, round
+   * trip time, estimated bandwidth and STUN consent-check loss. Also tunes
+   * how much data may queue on the channel, so fast links fill the pipe
+   * and slow ones are not flooded.
+   */
+  async stats(peerId) {
+    const peer = this.peers.get(peerId);
+    if (!peer) return null;
+    const out = {
+      connection: peer.pc.connectionState,
+      ice: peer.pc.iceConnectionState,
+      gathering: peer.pc.iceGatheringState,
+      localTypes: Array.from(peer.diag.local),
+      remoteTypes: Array.from(peer.diag.remote),
+      relayOnly: peer.relayOnly,
+    };
+    const stats = await peer.pc.getStats();
+    let pairId = null;
+    stats.forEach((s) => {
+      if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId;
+    });
+    stats.forEach((s) => {
+      if (!pairId && s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pairId = s.id;
+    });
+    const pair = pairId && stats.get(pairId);
+    if (pair) {
+      const local = stats.get(pair.localCandidateId) || {};
+      const remote = stats.get(pair.remoteCandidateId) || {};
+      Object.assign(out, {
+        localType: local.candidateType,
+        remoteType: remote.candidateType,
+        protocol: local.relayProtocol || local.protocol,
+        ipv6: [local.address, remote.address].some((a) => (a || '').includes(':')),
+        rtt: pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null,
+        bitrate: pair.availableOutgoingBitrate || null,
+        bytesSent: pair.bytesSent,
+        bytesReceived: pair.bytesReceived,
+      });
+      const prev = peer.lastPair;
+      if (prev && pair.requestsSent > prev.requestsSent) {
+        const sent = pair.requestsSent - prev.requestsSent;
+        const answered = pair.responsesReceived - prev.responsesReceived;
+        out.loss = Math.max(0, Math.min(1, 1 - answered / sent));
+      }
+      peer.lastPair = { requestsSent: pair.requestsSent, responsesReceived: pair.responsesReceived };
+      // Bandwidth-delay product with headroom, clamped between 1 and 16 MB.
+      if (out.bitrate && out.rtt != null) {
+        const bdp = (out.bitrate / 8) * Math.max(out.rtt, 20) / 1000;
+        peer.bufferLimit = Math.max(MIN_BUFFERED_AMOUNT, Math.min(16 * 1024 * 1024, bdp * 4));
+      }
+      out.bufferLimit = peer.bufferLimit;
+    }
+    return out;
   }
 
   _waitForBufferedAmountLow(dc) {
@@ -371,16 +483,11 @@ class WebRTCManager extends EventTarget {
       case 'typing':
         this._emit('typing', { peerId, username: peer.username });
         break;
-      case 'chat':
-        this._emit('chat-message', {
-          peerId,
-          username: peer.username,
-          text: String(msg.text),
-          timestamp: msg.timestamp,
-        });
-        break;
       default:
-        if (typeof msg.type === 'string' && msg.type.startsWith('file-')) this._emit('file-message', { peerId, msg });
+        if (typeof msg.type !== 'string') break;
+        if (msg.type.startsWith('file-')) this._emit('file-message', { peerId, msg });
+        else if (msg.type.startsWith('chat-')) this._emit('chat-event', { peerId, username: peer.username, msg });
+        else if (msg.type.startsWith('call-')) this._emit('call-event', { peerId, username: peer.username, msg });
         break;
     }
   }
@@ -420,4 +527,4 @@ class WebRTCManager extends EventTarget {
   }
 }
 
-window.DropLinkWebRTC = { WebRTCManager };
+window.DropLinkWebRTC = { WebRTCManager, explainFailure };
